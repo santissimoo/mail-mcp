@@ -21,6 +21,10 @@ import {
 
 const daemonUrl = "http://127.0.0.1:4791";
 
+function rejectRedirect(status: number) {
+  if (status >= 300 && status < 400) throw new Error("Mail daemon redirects are not allowed.");
+}
+
 const mailDaemon = defineProvider({
   name: "Mail MCP daemon",
   hosts: ["127.0.0.1:4791"],
@@ -34,11 +38,12 @@ const mailDaemon = defineProvider({
   async health({ account, fetch, signal }) {
     const response = await fetch(`${daemonUrl}/v1/accounts.list`, {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       signal,
       headers: { ...account.headers(), "content-type": "application/json" },
       body: "{}",
     });
+    rejectRedirect(response.status);
     if (response.status === 401) throw new Error("The mail-mcp daemon refused this token.");
     if (!response.ok) throw new Error(`The mail-mcp daemon answered HTTP ${response.status}.`);
     const listed = (await response.json()) as { accounts: { status: string }[] };
@@ -58,11 +63,12 @@ type Context = Q | M;
 async function daemon(ctx: Context, op: string, body: Record<string, unknown>) {
   const response = await ctx.fetch(`${daemonUrl}/v1/${op}`, {
     method: "POST",
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.any([...(ctx.signal ? [ctx.signal] : []), AbortSignal.timeout(60_000)]),
     headers: { ...ctx.user.accounts.mailDaemon.headers(), "content-type": "application/json" },
     body: JSON.stringify(body),
   });
+  rejectRedirect(response.status);
   const payload = (await response.json().catch(() => ({}))) as { error?: string; message?: string };
   if (!response.ok)
     throw new Error(

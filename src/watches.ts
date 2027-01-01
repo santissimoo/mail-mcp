@@ -562,7 +562,6 @@ async function deliverOnce(store: Store, log: (line: string) => void, fetcher: t
           outcome = transition({ status: response.status, success: response.ok, failed: !response.ok });
         }
       } catch {
-        if (!enabled()) continue;
         outcome = transition({ failed: true });
       }
     }
@@ -572,6 +571,8 @@ async function deliverOnce(store: Store, log: (line: string) => void, fetcher: t
       else store.finishDelivery(id, eventKey, { delivered: true });
       store.markWatch(id, { wakes: (store.watchById(id)?.wakes ?? 0) + 1, last_wake_at: Date.now(), last_error: null });
     } else {
+      // Pausing during a failed POST leaves the retry budget intact. Gone hooks are terminal.
+      if (!disable && !enabled()) continue;
       if (action === "exhaust") {
         if (!store.exhaustDelivery(id, eventKey) && !disable) continue;
       } else {
