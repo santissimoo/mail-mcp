@@ -1,0 +1,18 @@
+namespace mail
+
+priv fn google_id(raw: str, imap: bool) -> str {
+    let s = raw.trim()
+    let digits = true
+    let hex = true
+    for i in 0..s.len() {
+        digits = digits && std.text.is_ascii_digit(s.byte(i))
+        hex = hex && std.text.is_ascii_hexdigit(s.byte(i))
+    }
+    if digits && !s.is_empty() && (imap || (s.len() >= 17 && s.len() <= 20)) {
+        let n = std.num.parse_u64(s) ?? { return s }
+        let b = std.bytes.Bytes.new()
+        b.push_hex(n, 0, .Lower)
+        return b.to_str() ?? s
+    }
+    if hex && s.len() <= 16 { std.text.ascii_lower_str(s) } else { s }
+}

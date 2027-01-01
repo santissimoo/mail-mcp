@@ -1,0 +1,196 @@
+namespace mail
+
+@derive(Copy)
+priv struct Invalid {}
+
+@derive(std.Json)
+priv struct Filters {
+    accounts: Vec<str>,
+    matchAll: bool,
+    addresses: Vec<str>,
+    threadIds: Vec<str>,
+    fromContains: Vec<str>,
+    subjectContains: Vec<str>,
+    hasContentFilters: bool,
+    autoFollowThreads: bool,
+    ignoreSelf: bool,
+}
+
+priv fn checked_string(v: std.json.Value) -> str fails { Invalid } {
+    let .Some(s) = v.as_str() else { fail Invalid {} }
+    if s.trim().is_empty() { fail Invalid {} }
+    for i in 0..s.len() {
+        if s.byte(i) < 32 || s.byte(i) == 127 { fail Invalid {} }
+    }
+    s
+}
+
+priv fn strings(v: std.json.Value) -> Vec<str> fails { Invalid } {
+    if !v.is_array() { fail Invalid {} }
+    let result: Vec<str> = []
+    for i in 0..v.len() {
+        result.push(checked_string(v.at(i) ?? .Null)?)
+    }
+    result
+}
+
+priv fn stored(row: std.json.Value, key: str, legacy: str = "") -> Vec<str> fails { Invalid } {
+    let v = field(row, key)
+    if v.is_null() {
+        let old = string(row, legacy)
+        if old.is_empty() { return [] }
+        return [old]
+    }
+    strings(std.json.Value.parse(v.as_str() ?? "") ?? .Null)?
+}
+
+priv fn unpack(row: std.json.Value) -> Filters fails { Invalid } {
+    let addresses = stored(row, "addresses")?
+    let from = stored(row, "from_filters", "from_filter")?
+    let subject = stored(row, "subject_filters", "subject_filter")?
+    let content = !addresses.is_empty() || !from.is_empty() || !subject.is_empty()
+    let follow = field(row, "auto_follow_threads").as_u64()
+    Filters {
+        accounts: stored(row, "accounts")?,
+        matchAll: num(row, "match_all") == 1,
+        addresses: addresses,
+        threadIds: stored(row, "thread_ids")?,
+        fromContains: from,
+        subjectContains: subject,
+        hasContentFilters: content,
+        autoFollowThreads: if follow is .Some(n) { n == 1 } else { content },
+        ignoreSelf: (field(row, "ignore_self").as_u64() ?? 1) == 1,
+    }
+}
+
+priv fn address_filter(raw: str) -> str fails { Invalid } {
+    let s = std.text.lower(raw.trim())
+    let addr = if s.len() > 2 && s.starts_with("<") && s.ends_with(">") {
+        s[1..s.len()-1].clone()
+    } else { s.clone() }
+    for c in addr.chars() {
+        if std.text.is_whitespace(c) || c == '<' || c == '>' || c == ',' || c == ';' { fail Invalid {} }
+    }
+    let found: Option<u64> = try addr.find("@")
+    if found is .Some(at) {
+        for part in addr[at+1..addr.len()].clone().split(".") {
+            if part.is_empty() || part.starts_with("-") || part.ends_with("-") { fail Invalid {} }
+            for i in 0..part.len() {
+                let b = part.byte(i)
+                if !std.text.is_ascii_alnum(b) && b != '-' { fail Invalid {} }
+            }
+        }
+    }
+    addr
+}
+
+priv fn normalized(raw: str, key: str, google: bool) -> str fails { Invalid } {
+    match key {
+        "addresses" => address_filter(raw)?,
+        "threadIds" => if google { google_id(raw, false) } else { raw.trim() },
+        "accounts" => raw.clone(),
+        "keys" => raw.trim(),
+        _ => std.text.lower(raw.trim()),
+    }
+}
+
+priv fn change_list(input: std.json.Value, key: str, current: Vec<str>, op: str, google: bool) -> Vec<str> fails { Invalid } {
+    let has = input.get_view(key).is_some()
+    let value = field(input, key)
+    let raw: Vec<str> = if !has {
+        if op == "update" && key == "threadIds" { current.clone() } else { [] }
+    } else if value.is_str() && (key == "fromContains" || key == "subjectContains") {
+        [checked_string(value)?]
+    } else { strings(value)? }
+    let added: Vec<str> = []
+    for s in raw {
+        let item = normalized(s, key, google)?
+        if !added.contains(item) {
+            added.push(item.clone())
+            if added.len() > 500 && key != "accounts" { fail Invalid {} }
+        }
+    }
+    let next: Vec<str> = []
+    if op == "subscribe" || op == "unsubscribe" {
+        for item in current {
+            let compare = if key == "threadIds" && op == "unsubscribe" {
+                normalized(item, key, google)?
+            } else { item.clone() }
+            if (op == "subscribe" && key != "threadIds") || !added.contains(compare) {
+                next.push(item.clone())
+            }
+        }
+        if op == "subscribe" {
+            for s in added {
+                if !next.contains(s) { next.push(s.clone()) }
+            }
+        }
+        return next
+    }
+    if !has && key != "threadIds" { return current.clone() }
+    added
+}
+
+priv fn boolean(input: std.json.Value, key: str, fallback: bool) -> bool fails { Invalid } {
+    if input.get_view(key).is_none() { return fallback }
+    let .Some(b) = field(input, key).as_bool() else { fail Invalid {} }
+    b
+}
+
+priv fn check_accounts(ids: Vec<str>, configured: std.json.Value) -> bool fails { Invalid } {
+    if ids.is_empty() { fail Invalid {} }
+    let google = false
+    for id in ids {
+        let provider = string(configured, id)
+        if provider.is_empty() { fail Invalid {} }
+        if provider == "google" { google = true }
+    }
+    google
+}
+
+priv fn edit(req: std.json.Value) -> Filters fails { Invalid } {
+    let op = string(req, "op")
+    let input = field(req, "input")
+    let old = unpack(field(req, "watch"))?
+    let ids = if op == "update" || op == "create" {
+        change_list(input, "accounts", old.accounts, op, false)?
+    } else { old.accounts.clone() }
+    let google = check_accounts(ids, field(req, "providers"))?
+    let addresses = change_list(input, "addresses", old.addresses, op, google)?
+    let threads = change_list(input, "threadIds", old.threadIds, op, google)?
+    let from = change_list(input, "fromContains", old.fromContains, op, google)?
+    let subject = change_list(input, "subjectContains", old.subjectContains, op, google)?
+    if addresses.len() > 200 || threads.len() > 500 || from.len() > 100 || subject.len() > 100 { fail Invalid {} }
+    let content = !addresses.is_empty() || !from.is_empty() || !subject.is_empty()
+    let scoped = content || !threads.is_empty()
+    let all = if op == "create" { boolean(input, "matchAll", false)? } else { op == "update" && old.matchAll && !scoped }
+    if all == scoped { fail Invalid {} }
+    if op == "subscribe" {
+        let count: u64 = 0
+        for k in ["addresses", "threadIds", "fromContains", "subjectContains"] {
+            let v = field(input, k)
+            if v.is_str() || v.len() > 0 { count += 1 }
+        }
+        if count == 0 { fail Invalid {} }
+    }
+    let follow = if op == "create" { content } else { old.autoFollowThreads }
+    let _ = boolean(input, "enabled", true)?
+    let _ = boolean(input, "requireAck", true)?
+    Filters {
+        accounts: ids,
+        matchAll: all,
+        addresses: addresses,
+        threadIds: threads,
+        fromContains: from,
+        subjectContains: subject,
+        hasContentFilters: content,
+        autoFollowThreads: boolean(input, "autoFollowThreads", follow)?,
+        ignoreSelf: boolean(input, "ignoreSelf", old.ignoreSelf)?,
+    }
+}
+
+priv fn ack_keys(req: std.json.Value) -> Vec<str> fails { Invalid } {
+    let keys = change_list(req, "keys", [], "ack", false)?
+    if keys.is_empty() || keys.len() > 200 { fail Invalid {} }
+    keys
+}

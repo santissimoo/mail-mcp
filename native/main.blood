@@ -1,0 +1,44 @@
+namespace mail
+
+
+priv fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+priv fn string(v: std.json.Value, key: str) -> str {
+    field(v, key).as_str() ?? ""
+}
+
+priv fn num(v: std.json.Value, key: str) -> u64 {
+    field(v, key).as_u64() ?? 0
+}
+
+priv fn flag(v: std.json.Value, key: str) -> bool {
+    field(v, key).as_bool() ?? false
+}
+
+priv fn dispatch(req: std.json.Value) -> str fails { Invalid } {
+    match string(req, "op") {
+        "google" => std.json.encode(google_id(string(req, "raw"), flag(req, "imap"))),
+        "parse" => std.json.encode(unpack(field(req, "watch"))?),
+        "create" | "update" | "subscribe" | "unsubscribe" => std.json.encode(edit(req)?),
+        "ack" => std.json.encode(ack_keys(req)?),
+        "match" => std.json.encode(evaluate(req)?),
+        "address" => std.json.encode(address_matches(string(req, "participant"), string(req, "pattern"))),
+        "self" => std.json.encode(self_sent(field(req, "event"))),
+        "identity" => std.json.encode(identity(field(req, "event"))),
+        "delivery" => std.json.encode(transition(req)),
+        _ => fail Invalid {},
+    }
+}
+
+@export("mail_call")
+pub fn call(input: [u8], mut output: [u8]) -> u64 {
+    let req = std.json.Value.parse_bytes(input) ?? .Null
+    if !req.is_object() { return 0 }
+    let result = dispatch(req) ?? r#"{"mailError":"Invalid mail request or watch scope"}"#
+    if result.len() <= output.len() {
+        let _ = std.slice.copy_from(mut output, result)
+    }
+    result.len()
+}

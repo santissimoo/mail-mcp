@@ -1,0 +1,40 @@
+namespace mail
+
+@derive(std.Json)
+priv struct Transition {
+    action: str,
+    delay: Option<u64>,
+    error: Option<str>,
+    disable: bool,
+}
+
+priv fn transition(req: std.json.Value) -> Transition {
+    let attempts = num(req, "attempts")
+    let ack = flag(req, "ack")
+    let status = num(req, "status")
+    let result = Transition { action: "post", delay: .None, error: .None, disable: false }
+    if ack && attempts >= 8 {
+        result.action = "exhaust"
+        result.error = .Some("a wake was not acknowledged ($attempts attempts without an ack); see watches.pending")
+    } else if flag(req, "missing") {
+        result.action = if ack { "exhaust" } else { "drop" }
+        if ack { result.error = .Some("a wake was not acknowledged (no webhook in the keychain); see watches.pending") }
+    } else if flag(req, "success") {
+        result.action = if ack { "await" } else { "done" }
+        if ack {
+            let waits: [u64; 6] = [15, 30, 60, 120, 240, 480]
+            result.delay = .Some(waits[std.num.min(attempts, 5)] * 60000)
+        }
+    } else if status == 404 || status == 409 || status == 410 {
+        result.action = if ack { "exhaust" } else { "drop" }
+        result.disable = true
+        result.error = .Some("T3 webhook gone (HTTP $status); replace the webhook and re-enable the watch")
+    } else if flag(req, "failed") {
+        let delays: [u64; 6] = [30000, 120000, 600000, 3600000, 3600000, 21600000]
+        result.action = if ack || attempts < 6 { "retry" } else { "drop" }
+        if result.action == "retry" { result.delay = .Some(delays[std.num.min(attempts, 5)]) }
+        let detail = if status >= 100 && status <= 999 { "HTTP $status" } else { "transport unavailable" }
+        result.error = .Some("delivery failed: $detail")
+    }
+    result
+}

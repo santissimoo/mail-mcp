@@ -1,0 +1,121 @@
+namespace mail
+
+priv fn address_matches(participant: str, pattern: str) -> bool {
+    let p = std.text.lower(participant.trim())
+    let pat = std.text.lower(pattern.trim())
+    if p.is_empty() || pat.is_empty() { return false }
+    if pat.starts_with("@") { return p.ends_with(pat) }
+    if pat.contains("@") { return p == pat }
+    p.contains(pat)
+}
+
+priv fn self_sent(event: std.json.Value) -> bool {
+    let from = string(event, "from_addr")
+    !from.is_empty() && std.text.lower(from.trim()) == std.text.lower(string(event, "address").trim())
+}
+
+priv fn participants(event: std.json.Value, patterns: Vec<str>) -> bool {
+    if patterns.is_empty() { return true }
+    for pattern in patterns {
+        if address_matches(string(event, "from_addr"), pattern) { return true }
+    }
+    for key in ["to_addrs", "cc_addrs"] {
+        let list = field(event, key)
+        for i in 0..list.len() {
+            let addr = (list.at(i) ?? .Null).as_str() ?? ""
+            for pattern in patterns {
+                if address_matches(addr, pattern) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn contains_any(text: str, patterns: Vec<str>) -> bool {
+    if patterns.is_empty() { return true }
+    let lower = std.text.lower(text)
+    for pat in patterns {
+        if lower.contains(pat) { return true }
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct Decision {
+    matched: bool,
+    reason: Option<str>,
+    normalizedThreadId: Option<str>,
+    next: Option<Vec<str>>,
+}
+
+priv fn evaluate(req: std.json.Value) -> Decision fails { Invalid } {
+    let filters = unpack(field(req, "watch"))?
+    let event = field(req, "event")
+    let result = Decision { matched: false, reason: .None, normalizedThreadId: .None, next: .None }
+    if !filters.accounts.contains(string(event, "account")) || (filters.ignoreSelf && self_sent(event)) {
+        return result
+    }
+    let raw = string(event, "thread_id").trim()
+    let google = flag(req, "google")
+    let thread = if google { google_id(raw, false) } else { raw.clone() }
+    let follow = false
+    if !thread.is_empty() {
+        result.normalizedThreadId = .Some(thread.clone())
+        for id in filters.threadIds {
+            if normalized(id, "threadIds", google)? == thread {
+                result.matched = true
+                result.reason = .Some("thread")
+                follow = filters.threadIds[filters.threadIds.len()-1] != thread
+                break
+            }
+        }
+    }
+    if !result.matched {
+        if !filters.hasContentFilters {
+            if filters.threadIds.is_empty() && filters.matchAll {
+                result.reason = .Some("all")
+                result.matched = true
+            }
+            return result
+        }
+        if !participants(event, filters.addresses) ||
+           !contains_any(string(event, "from_addr"), filters.fromContains) ||
+           !contains_any(string(event, "subject"), filters.subjectContains) { return result }
+        result.matched = true
+        result.reason = .Some("filter")
+        follow = filters.autoFollowThreads && !thread.is_empty()
+    }
+    if follow {
+        let next: Vec<str> = []
+        for id in filters.threadIds {
+            if id != thread { next.push(id.clone()) }
+        }
+        next.push(thread.clone())
+        let limit = num(req, "limit")
+        result.next = .Some(if next.len() > limit { next.slice(next.len()-limit, next.len()) } else { next })
+    }
+    result
+}
+
+@derive(std.Json)
+priv struct Identity {
+    ref: str,
+    eventKey: str,
+    column: str,
+    value: str,
+}
+
+priv fn identity(event: std.json.Value) -> Identity {
+    let account = string(event, "account")
+    let mailbox = string(event, "mailbox")
+    let uid = num(event, "uid")
+    let reference = "$account:$mailbox:$uid"
+    let provider = string(event, "provider_id")
+    let has_provider = !provider.is_empty()
+    Identity {
+        ref: reference.clone(),
+        eventKey: if has_provider { "$account:pid:$provider" } else { reference },
+        column: if has_provider { "provider_id" } else { "message_id" },
+        value: if has_provider { provider } else { string(event, "message_id") },
+    }
+}

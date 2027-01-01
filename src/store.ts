@@ -1,5 +1,6 @@
 // Local state: metadata only. No message bodies, no tokens, no webhook URLs.
 
+import { identify } from "./native";
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -246,21 +247,10 @@ export class Store {
   // onFresh runs inside the same transaction, so a fresh message and the wakes it queues commit together or not at all.
   recordMessage(meta: MessageMeta, onFresh?: () => void) {
     const tx = this.db.transaction(() => {
-      const alreadySeen =
-        (meta.provider_id
-          ? Boolean(
-              this.db
-                .query("SELECT 1 FROM messages WHERE account = ? AND provider_id = ? LIMIT 1")
-                .get(meta.account, meta.provider_id),
-            )
-          : false) ||
-        (!meta.provider_id && meta.message_id
-          ? Boolean(
-              this.db
-                .query("SELECT 1 FROM messages WHERE account = ? AND message_id = ? LIMIT 1")
-                .get(meta.account, meta.message_id),
-            )
-          : false);
+      const { column, value } = identify(meta);
+      const alreadySeen = value && this.db
+        .query(`SELECT 1 FROM messages WHERE account = ? AND ${column} = ? LIMIT 1`)
+        .get(meta.account, value);
       const result = this.db
         .query(
           `INSERT OR IGNORE INTO messages (account, mailbox, uid, message_id, provider_id, thread_id, received_at, seen_at)

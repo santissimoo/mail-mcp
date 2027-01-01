@@ -3,18 +3,20 @@
   "version": "0.1.0",
   "license": "MIT",
   "private": true,
-  "workspaces": ["executor-app"],
+  "workspaces": [
+    "executor-app"
+  ],
   "type": "module",
   "scripts": {
     "start": "bun src/daemon.ts",
     "test": "bun test",
-    "typecheck": "tsc -p . && tsc --target esnext --module preserve --strict --skipLibCheck --noEmit executor-app/index.ts"
+    "typecheck": "bun check -p .",
+    "build": "sh scripts/build-native.sh"
   },
   "dependencies": {
     "imapflow": "2.15.2"
   },
   "devDependencies": {
-    "@types/bun": "1.4.5",
-    "typescript": "5.9.3"
+    "@types/bun": "1.4.5"
   }
 }

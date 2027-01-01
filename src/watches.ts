@@ -1,6 +1,7 @@
 // New-mail webhooks that wake a T3 thread, the same pattern as the Slack app's watches.
 // The T3 webhook URL is a secret and lives in the keychain; the store keeps only the watch's filters and health.
 
+import { mail, identify } from "./native";
 import { createHash } from "node:crypto";
 import { accountById, accounts } from "./accounts";
 import type { NewMailEvent } from "./imap-watch";
@@ -9,10 +10,6 @@ import { agentName } from "./service";
 import type { DeliveryCounts, MessageMeta, Store, Watch } from "./store";
 
 const t3WebhookHost = "relay.t3.codes";
-const webhookGoneStatuses = [404, 409, 410];
-const retryDelaysMs = [30_000, 120_000, 600_000, 3_600_000, 3_600_000, 6 * 3_600_000];
-const minute = 60_000;
-const ackWaitDelaysMs = [15 * minute, 30 * minute, 60 * minute, 120 * minute, 240 * minute, 480 * minute];
 export const maxAckModeAttempts = 8;
 export const maxAckKeys = 200;
 
@@ -22,7 +19,6 @@ export const maxThreadIdsPerWatch = 500;
 export const maxFromFiltersPerWatch = 100;
 export const maxSubjectFiltersPerWatch = 100;
 
-const MAX_UINT64 = 0xffffffffffffffffn;
 const webhookKey = (id: string) => `watch.${id}`;
 
 export class WatchNotFoundError extends Error {}
@@ -114,19 +110,7 @@ export type WatchLike = Pick<Watch, "accounts" | "from_filter" | "subject_filter
  * - Other strings (e.g. Microsoft base64 conversationIds) are returned trimmed unchanged.
  */
 export function normalizeGoogleId(raw: string, source: "imap" | "any" = "any"): string {
-  const s = raw.trim();
-  if (!s) return s;
-  if (source === "imap" && /^\d+$/.test(s)) {
-    return BigInt(s).toString(16);
-  }
-  if (/^\d{17,20}$/.test(s)) {
-    const value = BigInt(s);
-    if (value <= MAX_UINT64) return value.toString(16);
-  }
-  if (/^[0-9a-fA-F]{1,16}$/.test(s)) {
-    return s.toLowerCase();
-  }
-  return s;
+  return mail<string>("google", { raw, imap: source === "imap" });
 }
 
 export function normalizeEventThreadId(accountId: string, raw: string | null | undefined): string | null {
@@ -145,52 +129,35 @@ export function normalizeThreadIdForAccounts(raw: string, accountIds: string[]):
   return includesGoogle ? normalizeGoogleId(trimmed, "any") : trimmed;
 }
 
-function stringArray(input: unknown): string[] {
-  if (
-    !Array.isArray(input) ||
-    input.some((item) => typeof item !== "string" || !item.trim() || /[\x00-\x1f\x7f]/.test(item))
-  )
-    throw new Error("Expected an array of nonempty strings");
-  return input;
+type Filters = {
+  accounts: string[];
+  matchAll: boolean;
+  addresses: string[];
+  threadIds: string[];
+  fromContains: string[];
+  subjectContains: string[];
+  hasContentFilters: boolean;
+  autoFollowThreads: boolean;
+  ignoreSelf: boolean;
+};
+
+const providers = () => Object.fromEntries(accounts.map(({ id, provider }) => [id, provider]));
+
+export function parseWatchFilters(watch: WatchLike) {
+  return mail<Filters>("parse", { watch });
 }
 
-function normalizeStringList(input: StringOrList | undefined): string[] {
-  if (input === undefined) return [];
-  const items = stringArray(typeof input === "string" ? [input] : input);
-  return [...new Set(items.map((item) => item.trim().toLowerCase()))];
-}
-
-function normalizeAddressList(input: string[] | undefined): string[] {
-  if (input === undefined) return [];
-  const items = stringArray(input).map((raw) => {
-    const pattern = raw
-      .trim()
-      .replace(/^<(.+)>$/, "$1")
-      .toLowerCase();
-    if (
-      /[\s<>,;]/.test(pattern) ||
-      (pattern.includes("@") &&
-        !/^[^@]*@[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/.test(pattern))
-    )
-      throw new Error("Invalid address filter");
-    return pattern;
-  });
-  return [...new Set(items)];
-}
-
-function normalizeThreadIdList(input: string[] | undefined, accountIds: string[]): string[] {
-  if (input === undefined) return [];
-  return [...new Set(stringArray(input).map((raw) => normalizeThreadIdForAccounts(raw, accountIds)))];
-}
-
-function validateFlags(...values: unknown[]) {
-  if (values.some((value) => value !== undefined && typeof value !== "boolean")) throw new Error("Expected a boolean");
-}
-
-function requireScope(matchAll: boolean, ...filters: string[][]) {
-  const filtered = filters.some((list) => list.length > 0);
-  if (matchAll && filtered) throw new Error("matchAll cannot be combined with filters");
-  if (!matchAll && !filtered) throw new Error("Keep at least one filter or create a watch with matchAll:true");
+function filterColumns(filters: Filters) {
+  return {
+    accounts: JSON.stringify(filters.accounts),
+    match_all: Number(filters.matchAll),
+    addresses: JSON.stringify(filters.addresses),
+    thread_ids: JSON.stringify(filters.threadIds),
+    from_filter: filters.fromContains[0] ?? null,
+    from_filters: JSON.stringify(filters.fromContains),
+    subject_filter: filters.subjectContains[0] ?? null,
+    subject_filters: JSON.stringify(filters.subjectContains),
+  };
 }
 
 function normalizeLabel(label: string | null | undefined): string | null {
@@ -199,66 +166,9 @@ function normalizeLabel(label: string | null | undefined): string | null {
   return trimmed || null;
 }
 
-function parseJsonArray(raw: string | null | undefined): string[] {
-  if (raw == null) return [];
-  return stringArray(JSON.parse(raw));
-}
-
-export function parseWatchFilters(watch: WatchLike) {
-  const watchAccounts = parseJsonArray(watch.accounts);
-  const addresses = parseJsonArray(watch.addresses);
-  const threadIds = parseJsonArray(watch.thread_ids);
-  const fromContains =
-    watch.from_filters !== null && watch.from_filters !== undefined
-      ? parseJsonArray(watch.from_filters)
-      : watch.from_filter
-        ? [watch.from_filter]
-        : [];
-  const subjectContains =
-    watch.subject_filters !== null && watch.subject_filters !== undefined
-      ? parseJsonArray(watch.subject_filters)
-      : watch.subject_filter
-        ? [watch.subject_filter]
-        : [];
-  const hasContentFilters = addresses.length > 0 || fromContains.length > 0 || subjectContains.length > 0;
-  const autoFollowThreads =
-    watch.auto_follow_threads !== null && watch.auto_follow_threads !== undefined
-      ? watch.auto_follow_threads === 1
-      : hasContentFilters;
-  const ignoreSelf = watch.ignore_self !== undefined && watch.ignore_self !== null ? watch.ignore_self === 1 : true;
-  return {
-    accounts: watchAccounts,
-    matchAll: watch.match_all === 1,
-    addresses,
-    threadIds,
-    fromContains,
-    subjectContains,
-    hasContentFilters,
-    autoFollowThreads,
-    ignoreSelf,
-  };
-}
-
-function enforceLimits(filters: {
-  addresses: string[];
-  threadIds: string[];
-  fromContains: string[];
-  subjectContains: string[];
-}) {
-  if (filters.addresses.length > maxAddressesPerWatch)
-    throw new Error(`addresses may have at most ${maxAddressesPerWatch} entries`);
-  if (filters.threadIds.length > maxThreadIdsPerWatch)
-    throw new Error(`threadIds may have at most ${maxThreadIdsPerWatch} entries`);
-  if (filters.fromContains.length > maxFromFiltersPerWatch)
-    throw new Error(`fromContains may have at most ${maxFromFiltersPerWatch} entries`);
-  if (filters.subjectContains.length > maxSubjectFiltersPerWatch)
-    throw new Error(`subjectContains may have at most ${maxSubjectFiltersPerWatch} entries`);
-}
-
-function validateAccounts(accountIds: string[]) {
-  const ids = stringArray(accountIds);
+function validateAccounts(ids: string[]) {
   if (!ids.length) throw new Error("accounts needs at least one account");
-  return [...new Set(ids.map((id) => accountById(id).id))];
+  for (const id of ids) accountById(id);
 }
 
 const bareThreadLink = /^t3-thread:\/\/v2\/([a-f\d-]{36})\/([\w:%.-]+)$/i;
@@ -332,13 +242,13 @@ export const summarizeWatch = (
 
 // An opaque handle for a message the daemon has seen; it carries none of the message's content.
 export const messageRef = (meta: Pick<MessageMeta, "account" | "mailbox" | "uid">) =>
-  `${meta.account}:${meta.mailbox}:${meta.uid}`;
+  identify(meta).ref;
 
 export const deliveryEventKey = (event: Pick<MessageMeta, "account" | "mailbox" | "uid" | "provider_id">) =>
-  event.provider_id ? `${event.account}:pid:${event.provider_id}` : messageRef(event);
+  identify(event).eventKey;
 
 export const isEventFromSelf = (event: Pick<NewMailEvent, "from_addr" | "address">) =>
-  Boolean(event.from_addr && event.from_addr.trim().toLowerCase() === event.address.trim().toLowerCase());
+  mail<boolean>("self", { event });
 
 const canonicalThread = (t3Thread: string) => parseThreadLink(t3Thread.trim())?.bare ?? t3Thread.trim();
 
@@ -397,15 +307,7 @@ function fingerprintOfStored(watch: Watch) {
 export function validateStoredWatches(store: Store) {
   for (const watch of store.watches()) {
     try {
-      const filters = parseWatchFilters(watch);
-      validateAccounts(filters.accounts);
-      requireScope(
-        filters.matchAll,
-        filters.addresses,
-        filters.threadIds,
-        filters.fromContains,
-        filters.subjectContains,
-      );
+      mail("update", { input: {}, watch, providers: providers() });
     } catch {
       store.markWatch(watch.id, { enabled: 0, last_error: "Invalid or missing scope. Delete and recreate the watch." });
     }
@@ -443,31 +345,11 @@ export async function createWatch(store: Store, input: WatchInput, agent: string
   const label = normalizeLabel(input.label);
   const t3Thread = normalizeT3ThreadInput(input.t3Thread);
   agentName(agent);
-  validateFlags(input.matchAll, input.requireAck, input.autoFollowThreads, input.ignoreSelf);
-  const selected = validateAccounts(input.accounts);
-  const addresses = normalizeAddressList(input.addresses);
-  const threadIds = normalizeThreadIdList(input.threadIds, selected);
-  const fromContains = normalizeStringList(input.fromContains);
-  const subjectContains = normalizeStringList(input.subjectContains);
-  enforceLimits({ addresses, threadIds, fromContains, subjectContains });
-
-  requireScope(input.matchAll === true, addresses, threadIds, fromContains, subjectContains);
-  const hasContentFilters = addresses.length > 0 || fromContains.length > 0 || subjectContains.length > 0;
-  const autoFollowThreads = input.autoFollowThreads ?? hasContentFilters;
-  const ignoreSelf = input.ignoreSelf ?? true;
+  const { webhookUrl: _, ...settings } = input;
+  const filters = mail<Filters>("create", { input: settings, providers: providers() });
   const requireAck = input.requireAck ?? true;
   const idempotencyKey = normalizeIdempotencyKey(input.idempotencyKey);
-  const fingerprint = createFingerprint({
-    t3Thread,
-    accounts: selected,
-    addresses,
-    threadIds,
-    fromContains,
-    subjectContains,
-    autoFollowThreads,
-    ignoreSelf,
-    requireAck,
-  });
+  const fingerprint = createFingerprint({ t3Thread, ...filters, requireAck });
   const id = watcherIdFor(t3Thread, idempotencyKey ? `key:${idempotencyKey}` : `fingerprint:${fingerprint}`);
 
   backfillCreateFingerprints(store);
@@ -480,16 +362,9 @@ export async function createWatch(store: Store, input: WatchInput, agent: string
     id,
     label,
     t3_thread: t3Thread,
-    accounts: JSON.stringify(selected),
-    match_all: input.matchAll ? 1 : 0,
-    addresses: JSON.stringify(addresses),
-    thread_ids: JSON.stringify(threadIds),
-    from_filter: fromContains[0] ?? null,
-    from_filters: JSON.stringify(fromContains),
-    subject_filter: subjectContains[0] ?? null,
-    subject_filters: JSON.stringify(subjectContains),
-    auto_follow_threads: autoFollowThreads ? 1 : 0,
-    ignore_self: ignoreSelf ? 1 : 0,
+    ...filterColumns(filters),
+    auto_follow_threads: Number(filters.autoFollowThreads),
+    ignore_self: Number(filters.ignoreSelf),
     created_at: Date.now(),
     require_ack: requireAck ? 1 : 0,
     idempotency_key: idempotencyKey,
@@ -521,9 +396,7 @@ function watchersInScope(store: Store, input: { id?: string; t3Thread?: T3Thread
 
 export function ackWatch(store: Store, input: WatchAckInput, agent: string) {
   agentName(agent);
-  const keys = [...new Set(stringArray(input.keys).map((key) => key.trim()))];
-  if (keys.length === 0) throw new Error("keys is required: the eventKey of each wake you handled");
-  if (keys.length > maxAckKeys) throw new Error(`keys may have at most ${maxAckKeys} entries`);
+  const keys = mail<string[]>("ack", { keys: input.keys });
   const scope = watchersInScope(store, input);
   for (const watch of scope) validateAccounts(parseWatchFilters(watch).accounts);
   return store.ackDeliveries(
@@ -551,117 +424,35 @@ export function pendingForWatch(store: Store, input: WatchPendingInput, agent: s
   };
 }
 
-export function updateWatch(store: Store, input: WatchUpdateInput, agent: string) {
+function editWatch(
+  store: Store,
+  op: "update" | "subscribe" | "unsubscribe",
+  input: WatchUpdateInput,
+  agent: string,
+) {
   if (!input.id?.trim()) throw new Error("id is required");
   agentName(agent);
-  const existing = store.watchById(input.id.trim());
-  if (!existing) throw new WatchNotFoundError(`watch "${input.id}" not found`);
-
-  const current = parseWatchFilters(existing);
-  validateFlags(input.enabled, input.ignoreSelf, input.autoFollowThreads);
-  const nextAccounts = validateAccounts(input.accounts === undefined ? current.accounts : input.accounts);
-  const addresses = input.addresses !== undefined ? normalizeAddressList(input.addresses) : current.addresses;
-  const rawThreadIds = input.threadIds !== undefined ? input.threadIds : current.threadIds;
-  const threadIds = normalizeThreadIdList(rawThreadIds, nextAccounts);
-  const fromContains =
-    input.fromContains !== undefined ? normalizeStringList(input.fromContains) : current.fromContains;
-  const subjectContains =
-    input.subjectContains !== undefined ? normalizeStringList(input.subjectContains) : current.subjectContains;
-  enforceLimits({ addresses, threadIds, fromContains, subjectContains });
-
-  const matchAll =
-    current.matchAll && !addresses.length && !threadIds.length && !fromContains.length && !subjectContains.length;
-  requireScope(matchAll, addresses, threadIds, fromContains, subjectContains);
-  const label = input.label !== undefined ? normalizeLabel(input.label) : existing.label;
-  const autoFollowThreads =
-    input.autoFollowThreads !== undefined ? (input.autoFollowThreads ? 1 : 0) : existing.auto_follow_threads;
-  const ignoreSelf = input.ignoreSelf !== undefined ? (input.ignoreSelf ? 1 : 0) : existing.ignore_self;
-  const enabled = input.enabled !== undefined ? (input.enabled ? 1 : 0) : existing.enabled;
-
-  const updated = store.updateWatch(existing.id, {
-    label,
-    accounts: JSON.stringify(nextAccounts),
-    match_all: matchAll ? 1 : 0,
-    addresses: JSON.stringify(addresses),
-    thread_ids: JSON.stringify(threadIds),
-    from_filter: fromContains[0] ?? null,
-    from_filters: JSON.stringify(fromContains),
-    subject_filter: subjectContains[0] ?? null,
-    subject_filters: JSON.stringify(subjectContains),
-    auto_follow_threads: autoFollowThreads,
-    ignore_self: ignoreSelf,
-    enabled,
+  const watch = store.watchById(input.id.trim());
+  if (!watch) throw new WatchNotFoundError(`watch "${input.id}" not found`);
+  const filters = mail<Filters>(op, { input, watch, providers: providers() });
+  const updated = store.updateWatch(watch.id, {
+    ...filterColumns(filters),
+    ...(op === "update" && {
+      label: input.label !== undefined ? normalizeLabel(input.label) : watch.label,
+      auto_follow_threads: input.autoFollowThreads === undefined ? watch.auto_follow_threads : Number(filters.autoFollowThreads),
+      ignore_self: Number(filters.ignoreSelf),
+      enabled: input.enabled === undefined ? watch.enabled : Number(input.enabled),
+    }),
   });
   return summarizeWatch(updated!);
 }
 
-export function subscribeWatch(store: Store, input: WatchSubscribeInput, agent: string) {
-  if (!input.id?.trim()) throw new Error("id is required");
-  agentName(agent);
-  const existing = store.watchById(input.id.trim());
-  if (!existing) throw new WatchNotFoundError(`watch "${input.id}" not found`);
-
-  const current = parseWatchFilters(existing);
-  validateAccounts(current.accounts);
-
-  const addAddresses = normalizeAddressList(input.addresses);
-  const addThreads = normalizeThreadIdList(input.threadIds, current.accounts);
-  const addFrom = normalizeStringList(input.fromContains);
-  const addSubject = normalizeStringList(input.subjectContains);
-
-  requireScope(false, addAddresses, addThreads, addFrom, addSubject);
-  const addresses = [...new Set([...current.addresses, ...addAddresses])];
-  // Move newly subscribed / re-subscribed threads to the end (most recently used).
-  const addThreadSet = new Set(addThreads);
-  const threadIds = [...current.threadIds.filter((id) => !addThreadSet.has(id)), ...addThreads];
-  const fromContains = [...new Set([...current.fromContains, ...addFrom])];
-  const subjectContains = [...new Set([...current.subjectContains, ...addSubject])];
-  enforceLimits({ addresses, threadIds, fromContains, subjectContains });
-
-  const updated = store.updateWatch(existing.id, {
-    match_all: 0,
-    addresses: JSON.stringify(addresses),
-    thread_ids: JSON.stringify(threadIds),
-    from_filter: fromContains[0] ?? null,
-    from_filters: JSON.stringify(fromContains),
-    subject_filter: subjectContains[0] ?? null,
-    subject_filters: JSON.stringify(subjectContains),
-  });
-  return summarizeWatch(updated!);
-}
-
-export function unsubscribeWatch(store: Store, input: WatchSubscribeInput, agent: string) {
-  if (!input.id?.trim()) throw new Error("id is required");
-  agentName(agent);
-  const existing = store.watchById(input.id.trim());
-  if (!existing) throw new WatchNotFoundError(`watch "${input.id}" not found`);
-
-  const current = parseWatchFilters(existing);
-  validateAccounts(current.accounts);
-
-  const removeAddresses = new Set(normalizeAddressList(input.addresses));
-  const removeThreads = new Set(normalizeThreadIdList(input.threadIds, current.accounts));
-  const removeFrom = new Set(normalizeStringList(input.fromContains));
-  const removeSubject = new Set(normalizeStringList(input.subjectContains));
-
-  const addresses = current.addresses.filter((a) => !removeAddresses.has(a));
-  const threadIds = current.threadIds.filter(
-    (t) => !removeThreads.has(normalizeThreadIdForAccounts(t, current.accounts)),
-  );
-  const fromContains = current.fromContains.filter((f) => !removeFrom.has(f));
-  const subjectContains = current.subjectContains.filter((s) => !removeSubject.has(s));
-  requireScope(false, addresses, threadIds, fromContains, subjectContains);
-
-  const updated = store.updateWatch(existing.id, {
-    addresses: JSON.stringify(addresses),
-    thread_ids: JSON.stringify(threadIds),
-    from_filter: fromContains[0] ?? null,
-    from_filters: JSON.stringify(fromContains),
-    subject_filter: subjectContains[0] ?? null,
-    subject_filters: JSON.stringify(subjectContains),
-  });
-  return summarizeWatch(updated!);
-}
+export const updateWatch = (store: Store, input: WatchUpdateInput, agent: string) =>
+  editWatch(store, "update", input, agent);
+export const subscribeWatch = (store: Store, input: WatchSubscribeInput, agent: string) =>
+  editWatch(store, "subscribe", input, agent);
+export const unsubscribeWatch = (store: Store, input: WatchSubscribeInput, agent: string) =>
+  editWatch(store, "unsubscribe", input, agent);
 
 export async function removeWatch(store: Store, id: string) {
   await deleteSecret(webhookKey(id), "webhook");
@@ -669,15 +460,7 @@ export async function removeWatch(store: Store, id: string) {
 }
 
 export function addressMatches(participant: string, pattern: string): boolean {
-  const p = participant.trim().toLowerCase();
-  const pat = pattern.trim().toLowerCase();
-  if (!p || !pat) return false;
-  // Exact email address (has @ and does not start with @)
-  if (pat.includes("@") && !pat.startsWith("@")) return p === pat;
-  // Domain with leading @ (e.g. "@example.test")
-  if (pat.startsWith("@")) return p.endsWith(pat);
-  // Bare domains and other substrings match anywhere in the address.
-  return p.includes(pat);
+  return mail<boolean>("address", { participant, pattern });
 }
 
 export type MatchResult = {
@@ -686,68 +469,18 @@ export type MatchResult = {
   normalizedThreadId: string | null;
 };
 
+function decide(watch: WatchLike, event: NewMailEvent, limit: number) {
+  const google = accounts.some((account) => account.id === event.account && account.provider === "google");
+  return mail<MatchResult & { next: string[] | null }>("match", { watch, event, google, limit });
+}
+
 export function evaluateMatch(watch: WatchLike, event: NewMailEvent): MatchResult {
-  const filters = parseWatchFilters(watch);
-  if (!filters.accounts.includes(event.account)) return { matched: false, reason: null, normalizedThreadId: null };
-  if (filters.ignoreSelf && isEventFromSelf(event)) return { matched: false, reason: null, normalizedThreadId: null };
-
-  const account = accounts.find((candidate) => candidate.id === event.account);
-  const isGoogle = account?.provider === "google";
-  const normalizedThreadId = normalizeEventThreadId(event.account, event.thread_id);
-
-  const hasThreads = filters.threadIds.length > 0;
-  const hasContentFilters = filters.hasContentFilters;
-
-  if (!hasThreads && !hasContentFilters) {
-    return { matched: filters.matchAll, reason: filters.matchAll ? "all" : null, normalizedThreadId };
-  }
-
-  const threadMatched =
-    normalizedThreadId !== null &&
-    filters.threadIds.some((id) => (isGoogle ? normalizeGoogleId(id, "any") : id.trim()) === normalizedThreadId);
-
-  if (threadMatched) {
-    return { matched: true, reason: "thread", normalizedThreadId };
-  }
-
-  if (!hasContentFilters) {
-    return { matched: false, reason: null, normalizedThreadId };
-  }
-
-  if (filters.addresses.length > 0) {
-    const participants = [event.from_addr, ...(event.to_addrs ?? []), ...(event.cc_addrs ?? [])]
-      .filter((addr): addr is string => Boolean(addr && addr.trim()))
-      .map((addr) => addr.trim().toLowerCase());
-    const anyParticipantMatches = participants.some((participant) =>
-      filters.addresses.some((pattern) => addressMatches(participant, pattern)),
-    );
-    if (!anyParticipantMatches) return { matched: false, reason: null, normalizedThreadId };
-  }
-
-  if (filters.fromContains.length > 0) {
-    const from = (event.from_addr ?? "").toLowerCase();
-    if (!filters.fromContains.some((needle) => from.includes(needle))) {
-      return { matched: false, reason: null, normalizedThreadId };
-    }
-  }
-
-  if (filters.subjectContains.length > 0) {
-    const subject = (event.subject ?? "").toLowerCase();
-    if (!filters.subjectContains.some((needle) => subject.includes(needle))) {
-      return { matched: false, reason: null, normalizedThreadId };
-    }
-  }
-
-  return { matched: true, reason: "filter", normalizedThreadId };
+  const { next, ...result } = decide(watch, event, maxThreadIdsPerWatch);
+  return result;
 }
 
 export function matches(watch: WatchLike, event: NewMailEvent) {
   return evaluateMatch(watch, event).matched;
-}
-
-function appendThreadLru(current: string[], threadId: string, limit = maxThreadIdsPerWatch): string[] {
-  const next = [...current.filter((id) => id !== threadId), threadId];
-  return next.length > limit ? next.slice(next.length - limit) : next;
 }
 
 export function wakePayload(event: NewMailEvent, watch?: Pick<Watch, "id" | "label">) {
@@ -770,21 +503,9 @@ export function enqueueWakes(store: Store, event: NewMailEvent, threadLimit = ma
   let queued = 0;
   const eventKey = deliveryEventKey(event);
   for (const watch of store.watches()) {
-    const result = evaluateMatch(watch, event);
+    const result = decide(watch, event, threadLimit);
     if (!result.matched) continue;
-    const filters = parseWatchFilters(watch);
-    if (result.normalizedThreadId) {
-      if (result.reason === "filter" && filters.autoFollowThreads) {
-        const nextThreads = appendThreadLru(filters.threadIds, result.normalizedThreadId, threadLimit);
-        store.updateWatch(watch.id, { thread_ids: JSON.stringify(nextThreads) });
-      } else if (
-        result.reason === "thread" &&
-        filters.threadIds[filters.threadIds.length - 1] !== result.normalizedThreadId
-      ) {
-        const nextThreads = appendThreadLru(filters.threadIds, result.normalizedThreadId, threadLimit);
-        store.updateWatch(watch.id, { thread_ids: JSON.stringify(nextThreads) });
-      }
-    }
+    if (result.next) store.updateWatch(watch.id, { thread_ids: JSON.stringify(result.next) });
     store.enqueueDelivery(watch.id, eventKey, wakePayload(event, watch));
     queued++;
   }
@@ -813,84 +534,62 @@ export async function deliverDue(
   return running;
 }
 
+type Transition = {
+  action: "post" | "done" | "await" | "drop" | "exhaust" | "retry";
+  disable: boolean;
+  delay: number | null;
+  error: string | null;
+};
+
 async function deliverOnce(store: Store, log: (line: string) => void, fetcher: typeof fetch) {
   for (const delivery of store.dueDeliveries()) {
-    if (store.watchById(delivery.watch_id)?.enabled !== 1) continue;
-    const attempt = delivery.attempts + 1;
+    const { watch_id: id, event_key: eventKey, attempts } = delivery;
     const requireAck = delivery.require_ack === 1;
-    const exhaust = (reason: string) => {
-      if (!store.exhaustDelivery(delivery.watch_id, delivery.event_key)) return;
-      store.markWatch(delivery.watch_id, {
-        last_error: `a wake was not acknowledged (${reason}); see watches.pending`,
-      });
-      log(`watch ${delivery.watch_id.slice(0, 8)}: wake exhausted (${reason})`);
-    };
-    try {
-      if (requireAck && delivery.attempts >= maxAckModeAttempts) {
-        exhaust(`${delivery.attempts} attempts without an ack`);
-        continue;
+    const enabled = () => store.watchById(id)?.enabled === 1;
+    if (!enabled()) continue;
+    const transition = (input: object) => mail<Transition>("delivery", { attempts, ack: requireAck, ...input });
+    let outcome = transition({});
+    if (outcome.action === "post") {
+      try {
+        const url = await readSecret(webhookKey(id), "webhook");
+        if (!enabled()) continue;
+        if (!url) outcome = transition({ missing: true });
+        else {
+          requireT3WebhookUrl(url);
+          const attempt = attempts + 1;
+          const response = await fetcher(url, {
+            redirect: "error",
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({
+              ...JSON.parse(delivery.payload),
+              eventKey,
+              attempt,
+              deliveryKey: `${eventKey}#${attempt}`,
+              requireAck,
+            }),
+            signal: AbortSignal.timeout(20_000),
+          });
+          outcome = transition({ status: response.status, success: response.ok, failed: !response.ok });
+        }
+      } catch {
+        if (!enabled()) continue;
+        outcome = transition({ failed: true });
       }
-      const url = await readSecret(webhookKey(delivery.watch_id), "webhook");
-      if (store.watchById(delivery.watch_id)?.enabled !== 1) continue;
-      if (!url) {
-        if (requireAck) exhaust("no webhook in the keychain");
-        else store.finishDelivery(delivery.watch_id, delivery.event_key, { delivered: false, retryAt: null });
-        continue;
+    }
+    const { action, delay, error, disable } = outcome;
+    if (action === "done" || action === "await") {
+      if (action === "await") store.markPostedAwaitingAck(id, eventKey, Date.now() + delay!);
+      else store.finishDelivery(id, eventKey, { delivered: true });
+      store.markWatch(id, { wakes: (store.watchById(id)?.wakes ?? 0) + 1, last_wake_at: Date.now(), last_error: null });
+    } else {
+      if (action === "exhaust") {
+        if (!store.exhaustDelivery(id, eventKey) && !disable) continue;
+      } else {
+        store.finishDelivery(id, eventKey, { delivered: false, retryAt: delay === null ? null : Date.now() + delay });
       }
-      const body = {
-        ...JSON.parse(delivery.payload),
-        eventKey: delivery.event_key,
-        attempt,
-        deliveryKey: `${delivery.event_key}#${attempt}`,
-        requireAck,
-      };
-      requireT3WebhookUrl(url);
-      const response = await fetcher(url, {
-        redirect: "error",
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(20_000),
-      });
-      if (response.ok) {
-        if (requireAck)
-          store.markPostedAwaitingAck(
-            delivery.watch_id,
-            delivery.event_key,
-            Date.now() + ackWaitDelaysMs[Math.min(attempt - 1, ackWaitDelaysMs.length - 1)]!,
-          );
-        else store.finishDelivery(delivery.watch_id, delivery.event_key, { delivered: true });
-        const watch = store.watchById(delivery.watch_id);
-        store.markWatch(delivery.watch_id, {
-          wakes: (watch?.wakes ?? 0) + 1,
-          last_wake_at: Date.now(),
-          last_error: null,
-        });
-        continue;
-      }
-      if (webhookGoneStatuses.includes(response.status)) {
-        store.markWatch(delivery.watch_id, {
-          enabled: 0,
-          last_error: `T3 webhook gone (HTTP ${response.status}); replace the webhook and re-enable the watch`,
-        });
-        if (requireAck) store.exhaustDelivery(delivery.watch_id, delivery.event_key);
-        else store.finishDelivery(delivery.watch_id, delivery.event_key, { delivered: false, retryAt: null });
-        log(`watch ${delivery.watch_id.slice(0, 8)} disabled: webhook gone`);
-        continue;
-      }
-      throw new Error(`HTTP ${response.status}`);
-    } catch (error) {
-      if (store.watchById(delivery.watch_id)?.enabled !== 1) continue;
-      const delay = retryDelaysMs[delivery.attempts];
-      const retryAt = requireAck
-        ? Date.now() + (delay ?? retryDelaysMs.at(-1)!)
-        : delay === undefined
-          ? null
-          : Date.now() + delay;
-      store.finishDelivery(delivery.watch_id, delivery.event_key, { delivered: false, retryAt });
-      store.markWatch(delivery.watch_id, {
-        last_error: `delivery failed: ${error instanceof Error && /^HTTP [0-9]{3}$/.test(error.message) ? error.message : "transport unavailable"}`,
-      });
+      if (error) store.markWatch(id, { last_error: error, ...(disable && { enabled: 0 }) });
+      if (disable || action === "exhaust") log(`watch ${id.slice(0, 8)}: ${error}`);
     }
   }
 }
