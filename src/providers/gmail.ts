@@ -1,5 +1,6 @@
 // Gmail REST API (v1) operations with the account's OAuth token.
 
+import { mail } from "../native";
 import type { Account } from "../accounts";
 import type { TokenManager } from "../tokens";
 import { htmlToText, parseAddressList } from "./mime";
@@ -31,57 +32,45 @@ type GmailMessage = {
 
 const api = "https://gmail.googleapis.com/gmail/v1/users/me";
 
-const header = (message: GmailMessage, name: string) =>
-  message.payload?.headers?.find((h) => h.name.toLowerCase() === name.toLowerCase())?.value ?? null;
+const pathFor = (method: string, args: object = {}) => mail<string>("gmailPath", { method, ...args });
 
-const decodeBody = (data: string | undefined) => (data ? Buffer.from(data, "base64url").toString("utf8") : "");
+type Headers = Omit<MessageSummary, "from" | "to"> & {
+  from: string | null;
+  to: string | null;
+  cc: string | null;
+  messageIdHeader: string | null;
+  references: string | null;
+};
 
-function collectParts(part: GmailPart | undefined, into: GmailPart[] = []) {
-  if (!part) return into;
-  into.push(part);
-  for (const child of part.parts ?? []) collectParts(child, into);
-  return into;
-}
-
-function bodyText(message: GmailMessage) {
-  const parts = collectParts(message.payload);
-  const plain = parts.find((part) => part.mimeType === "text/plain" && !part.filename);
-  if (plain?.body?.data) return decodeBody(plain.body.data);
-  const html = parts.find((part) => part.mimeType === "text/html" && !part.filename);
-  return html?.body?.data ? htmlToText(decodeBody(html.body.data)) : "";
-}
-
-function summarize(message: GmailMessage): MessageSummary {
-  const labels = message.labelIds ?? [];
-  return {
-    id: message.id,
-    threadId: message.threadId,
-    from: parseAddressList(header(message, "From"))[0] ?? null,
-    to: parseAddressList(header(message, "To")),
-    subject: header(message, "Subject") ?? "",
-    date: message.internalDate ? new Date(Number(message.internalDate)).toISOString() : (header(message, "Date") ?? ""),
-    snippet: message.snippet ?? "",
-    unread: labels.includes("UNREAD"),
-    labels,
+function project(message: GmailMessage) {
+  const { payload, ...meta } = message;
+  const { from, to, cc, messageIdHeader, references, ...fields } = mail<Headers>("gmailSummary", {
+    message: { ...meta, payload: { headers: payload?.headers } },
+  });
+  const summary: MessageSummary = {
+    ...fields,
+    from: parseAddressList(from)[0] ?? null,
+    to: parseAddressList(to),
+    date: message.internalDate ? new Date(Number(message.internalDate)).toISOString() : fields.date,
   };
+  return { summary, cc, messageIdHeader, references };
 }
 
 function full(message: GmailMessage): FullMessage {
-  const text = bodyText(message);
+  const { summary, cc, messageIdHeader, references } = project(message);
+  const { encoded, html, attachments } = mail<{ encoded: string; html: boolean; attachments: FullMessage["attachments"] }>(
+    "gmailBody", { payload: message.payload },
+  );
+  const decoded = Buffer.from(encoded, "base64url").toString("utf8");
+  const text = html ? htmlToText(decoded) : decoded;
   return {
-    ...summarize(message),
-    cc: parseAddressList(header(message, "Cc")),
-    messageIdHeader: header(message, "Message-ID"),
-    references: header(message, "References"),
+    ...summary,
+    cc: parseAddressList(cc),
+    messageIdHeader,
+    references,
     text: text.slice(0, maxBodyChars),
     truncated: text.length > maxBodyChars,
-    attachments: collectParts(message.payload)
-      .filter((part) => part.filename)
-      .map((part) => ({
-        filename: part.filename!,
-        mimeType: part.mimeType ?? "application/octet-stream",
-        size: part.body?.size ?? 0,
-      })),
+    attachments,
   };
 }
 
@@ -116,39 +105,34 @@ export class GmailOps implements MailOps {
     return (response.status === 204 ? null : await response.json()) as T;
   }
 
-  private async metadataBatch(ids: string[]) {
-    const params =
-      "format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date";
-    return Promise.all(ids.map((id) => this.request<GmailMessage>(`/messages/${id}?${params}`)));
+  private async list(method: "search" | "unread", limit: number, query = "") {
+    const listed = await this.request<{ messages?: { id: string }[] }>(pathFor(method, { query, limit }));
+    return Promise.all((listed.messages ?? []).map(async ({ id }) =>
+      project(await this.request<GmailMessage>(pathFor("metadata", { id }))).summary,
+    ));
   }
 
-  async search(query: string, limit: number) {
-    const listed = await this.request<{ messages?: { id: string }[] }>(
-      `/messages?${new URLSearchParams({ q: query, maxResults: String(Math.min(limit, 100)) })}`,
-    );
-    return (await this.metadataBatch((listed.messages ?? []).map((m) => m.id))).map(summarize);
+  search(query: string, limit: number) {
+    return this.list("search", limit, query);
   }
 
   listUnread(limit: number) {
-    return this.search("is:unread in:inbox", limit);
+    return this.list("unread", limit);
   }
 
   async readMessage(id: string) {
-    return full(await this.request<GmailMessage>(`/messages/${encodeURIComponent(id)}?format=full`));
+    return full(await this.request<GmailMessage>(pathFor("read", { id })));
   }
 
   async readThread(threadId: string): Promise<Thread> {
-    const normalized = /^\d{17,20}$/.test(threadId.trim()) ? BigInt(threadId.trim()).toString(16) : threadId.trim();
-    const thread = await this.request<{ id: string; messages?: GmailMessage[] }>(
-      `/threads/${encodeURIComponent(normalized)}?format=full`,
-    );
+    const thread = await this.request<{ id: string; messages?: GmailMessage[] }>(pathFor("thread", { id: threadId }));
     const messages = (thread.messages ?? []).map(full);
     return { id: thread.id, subject: messages[0]?.subject ?? "", messages };
   }
 
   async listLabels() {
     if (!this.labelCache) {
-      const listed = await this.request<{ labels?: { id: string; name: string }[] }>("/labels");
+      const listed = await this.request<{ labels?: { id: string; name: string }[] }>(pathFor("labels"));
       this.labelCache = (listed.labels ?? []).map(({ id, name }) => ({ id, name }));
     }
     return this.labelCache;
@@ -156,12 +140,9 @@ export class GmailOps implements MailOps {
 
   async resolve(hint: { messageIdHeader?: string | null; gmailMessageId?: string | null }) {
     // IMAP's X-GM-MSGID is the decimal form of the API's hex message id.
-    if (hint.gmailMessageId && /^\d+$/.test(hint.gmailMessageId)) return BigInt(hint.gmailMessageId).toString(16);
-    if (hint.gmailMessageId) return hint.gmailMessageId;
+    if (hint.gmailMessageId) return mail<string>("google", { raw: hint.gmailMessageId, imap: true });
     if (hint.messageIdHeader) {
-      const found = await this.request<{ messages?: { id: string }[] }>(
-        `/messages?${new URLSearchParams({ q: `in:anywhere rfc822msgid:${hint.messageIdHeader}`, maxResults: "1" })}`,
-      );
+      const found = await this.request<{ messages?: { id: string }[] }>(pathFor("resolve", { id: hint.messageIdHeader }));
       return found.messages?.[0]?.id ?? null;
     }
     return null;

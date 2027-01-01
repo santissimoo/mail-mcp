@@ -33,6 +33,12 @@ priv fn dispatch(req: std.json.Value) -> str fails { Invalid } {
         "addresses" => std.json.encode(addresses(field(req, "list"))),
         "secondary" => std.json.encode(secondary(req)),
         "recover" => std.json.encode(recover(req)),
+        "gmailPath" => std.json.encode(gmail_path(req)?),
+        "graphPath" => std.json.encode(graph_path(req)?),
+        "gmailSummary" => std.json.encode(gmail_summary(field(req, "message"))),
+        "gmailBody" => std.json.encode(gmail_body(field(req, "payload"))),
+        "graphSummary" => std.json.encode(graph_summary(field(req, "message"))),
+        "recipients" => std.json.encode(recipients(field(req, "people"))),
         _ => fail Invalid {},
     }
 }

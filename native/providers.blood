@@ -1,0 +1,223 @@
+namespace mail
+
+priv fn path_segment(value: str) -> str {
+    let encoded = ""
+    std.url.encode_component(mut encoded, value)
+    encoded
+}
+
+priv fn gmail_path(req: std.json.Value) -> str fails { Invalid } {
+    let op = string(req, "method")
+    let id = string(req, "id")
+    let segment = path_segment(id)
+    match op {
+        "metadata" => "/messages/$segment?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date",
+        "read" => "/messages/$segment?format=full",
+        "thread" => {
+            let thread = path_segment(google_id(id, false))
+            "/threads/$thread?format=full"
+        },
+        "labels" => "/labels",
+        "search" | "unread" | "resolve" => {
+            let params = std.url.QueryParams.new()
+            let query = match op {
+                "resolve" => "in:anywhere rfc822msgid:$id",
+                "unread" => "is:unread in:inbox",
+                _ => string(req, "query"),
+            }
+            params.append("q", query)
+            let limit = if op == "resolve" { 1 } else { std.num.min(num(req, "limit"), 100) }
+            params.append("maxResults", "$limit")
+            "/messages?${params.to_str()}"
+        },
+        _ => fail Invalid {},
+    }
+}
+
+priv fn graph_path(req: std.json.Value) -> str fails { Invalid } {
+    let op = string(req, "method")
+    let id = string(req, "id")
+    let summary = "id,conversationId,subject,bodyPreview,receivedDateTime,isRead,categories,from,toRecipients,parentFolderId"
+    let full = "$summary,ccRecipients,internetMessageId,body,hasAttachments"
+    let segment = path_segment(id)
+    let quoted = id.replace("'", "''")
+    let params = std.url.QueryParams.new()
+    let path = "/messages"
+    match op {
+        "labels" => return "/outlook/masterCategories",
+        "read" => return "/messages/$segment?$$select=$full",
+        "attachments" => return "/messages/$segment/attachments?$$select=name,contentType,size",
+        "search" | "unread" => {
+            if op == "unread" {
+                path = "/mailFolders/inbox/messages"
+                params.append(r"$filter", "receivedDateTime ge 1900-01-01T00:00:00Z and isRead eq false")
+            } else {
+                let query = string(req, "query").replace("\"", "")
+                params.append(r"$search", "\"$query\"")
+            }
+            let limit = std.num.min(num(req, "limit"), 50)
+            params.append(r"$top", "$limit")
+            params.append(r"$select", summary)
+            if op == "unread" { params.append(r"$orderby", "receivedDateTime desc") }
+        },
+        "thread" => {
+            params.append(r"$filter", "conversationId eq '$quoted'")
+            params.append(r"$select", full)
+            params.append(r"$top", "50")
+        },
+        "resolve" => {
+            params.append(r"$filter", "internetMessageId eq '$quoted'")
+            params.append(r"$select", "id")
+            params.append(r"$top", "1")
+        },
+        _ => fail Invalid {},
+    }
+    "$path?${params.to_str()}"
+}
+
+@derive(std.Json)
+priv struct Address {
+    name: Option<str>,
+    address: str,
+}
+
+priv fn recipient(person: std.json.Value) -> Option<Address> {
+    let email = field(person, "emailAddress")
+    let addr = string(email, "address")
+    if addr.is_empty() { return .None }
+    .Some(Address { name: field(email, "name").as_str(), address: std.text.lower(addr) })
+}
+
+priv fn recipients(people: std.json.Value) -> Vec<Address> {
+    let out: Vec<Address> = []
+    for i in 0..people.len() {
+        if recipient(people.at(i) ?? .Null) is .Some(person) { out.push(person) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct GraphSummary {
+    id: str,
+    threadId: str,
+    from: Option<Address>,
+    to: Vec<Address>,
+    subject: str,
+    date: str,
+    snippet: str,
+    unread: bool,
+    labels: Vec<str>,
+}
+
+priv fn graph_summary(message: std.json.Value) -> GraphSummary {
+    GraphSummary {
+        id: string(message, "id"),
+        threadId: string(message, "conversationId"),
+        from: recipient(field(message, "from")),
+        to: recipients(field(message, "toRecipients")),
+        subject: string(message, "subject"),
+        date: string(message, "receivedDateTime"),
+        snippet: string(message, "bodyPreview"),
+        unread: !(field(message, "isRead").as_bool() ?? true),
+        labels: string_values(field(message, "categories")),
+    }
+}
+
+@derive(std.Json)
+priv struct Attachment {
+    filename: str,
+    mimeType: str,
+    size: u64,
+}
+
+priv struct Parts {
+    plain: Option<str>,
+    html: Option<str>,
+    files: Vec<Attachment>,
+}
+
+priv fn scan(part: std.json.Value, mut parts: Parts) {
+    let filename = string(part, "filename")
+    let mime = field(part, "mimeType").as_str() ?? "application/octet-stream"
+    let body = field(part, "body")
+    if !filename.is_empty() {
+        parts.files.push(Attachment { filename: filename, mimeType: mime, size: num(body, "size") })
+    } else if mime == "text/plain" && parts.plain.is_none() {
+        parts.plain = .Some(string(body, "data"))
+    } else if mime == "text/html" && parts.html.is_none() {
+        parts.html = .Some(string(body, "data"))
+    }
+    let children = field(part, "parts")
+    for i in 0..children.len() {
+        scan(children.at(i) ?? .Null, mut parts)
+    }
+}
+
+@derive(std.Json)
+priv struct Body {
+    encoded: str,
+    html: bool,
+    attachments: Vec<Attachment>,
+}
+
+priv fn gmail_body(payload: std.json.Value) -> Body {
+    let parts = Parts { plain: .None, html: .None, files: [] }
+    scan(payload, mut parts)
+    let plain = parts.plain ?? ""
+    Body {
+        encoded: if plain.is_empty() { parts.html ?? "" } else { plain.clone() },
+        html: plain.is_empty(),
+        attachments: parts.files,
+    }
+}
+
+priv fn header(headers: std.json.Value, name: str) -> Option<str> {
+    for i in 0..headers.len() {
+        let h = headers.at(i) ?? .Null
+        if std.text.ascii_lower_str(string(h, "name")) == name { return field(h, "value").as_str() }
+    }
+    .None
+}
+
+@derive(std.Json)
+priv struct GmailSummary {
+    id: str,
+    threadId: str,
+    from: Option<str>,
+    to: Option<str>,
+    cc: Option<str>,
+    messageIdHeader: Option<str>,
+    references: Option<str>,
+    subject: str,
+    date: str,
+    snippet: str,
+    unread: bool,
+    labels: Vec<str>,
+}
+
+priv fn gmail_summary(message: std.json.Value) -> GmailSummary {
+    let headers = field(field(message, "payload"), "headers")
+    let labels = string_values(field(message, "labelIds"))
+    GmailSummary {
+        id: string(message, "id"),
+        threadId: string(message, "threadId"),
+        from: header(headers, "from"),
+        to: header(headers, "to"),
+        cc: header(headers, "cc"),
+        messageIdHeader: header(headers, "message-id"),
+        references: header(headers, "references"),
+        subject: header(headers, "subject") ?? "",
+        date: header(headers, "date") ?? "",
+        snippet: string(message, "snippet"),
+        unread: labels.contains("UNREAD"),
+        labels: labels,
+    }
+}
+
+priv fn string_values(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        if (list.at(i) ?? .Null).as_str() is .Some(s) { out.push(s) }
+    }
+    out
+}
