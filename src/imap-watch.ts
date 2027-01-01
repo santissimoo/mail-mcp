@@ -3,6 +3,7 @@
 // Reconnects with jittered exponential backoff; every (re)connect first catches up from the last seen UID, so nothing is missed.
 // OAuth IMAP sessions end with the access token (~1 hour), so the session is closed and reopened just before the token expires.
 
+import { mail } from "./native";
 import { ImapFlow, type FetchMessageObject, type ListResponse } from "imapflow";
 import { imapHost, type Account } from "./accounts";
 import type { MessageMeta, Store } from "./store";
@@ -44,85 +45,43 @@ export type WatcherStatus = {
   mailboxes: MailboxLoopStatus[];
 };
 
-const maxBackoffMs = 5 * 60_000;
-const firstSyncLookback = 50;
 // Short, so a half-open socket (Wi-Fi change, sleep) is noticed in minutes, not hours.
 const idleRestartMs = 9 * 60_000;
 const heartbeatMs = 2 * 60_000;
 const sessionLeadMs = 2 * 60_000;
 const stableSessionMs = 10 * 60_000;
 
-const backoffFor = (attempt: number) =>
-  Math.min(maxBackoffMs, 2_000 * 2 ** Math.min(attempt, 8)) * (0.75 + Math.random() * 0.5);
-
 const firstAddress = (list: { address?: string; name?: string }[] | undefined) =>
   list?.[0]?.address?.trim().toLowerCase() ?? null;
 
 export function extractAddresses(list: { address?: string; name?: string }[] | undefined): string[] {
-  if (!list?.length) return [];
-  const seen = new Set<string>();
-  for (const entry of list) {
-    const addr = entry?.address?.trim().toLowerCase();
-    if (addr) seen.add(addr);
-  }
-  return [...seen];
+  return mail<string[]>("addresses", { list });
 }
 
-export function isDraftMessage(mailbox: string, flags?: Iterable<string>, labels?: Iterable<string>): boolean {
-  if (/\bdrafts?\b/i.test(mailbox)) return true;
-  if (flags) {
-    for (const flag of flags) {
-      if (flag.toLowerCase() === "\\draft") return true;
-    }
-  }
-  if (labels) {
-    for (const label of labels) {
-      const lower = label.toLowerCase();
-      if (lower === "\\draft" || lower === "\\drafts" || lower === "[gmail]/drafts") return true;
-    }
-  }
-  return false;
+function ignored(mailbox: string, draftOnly: boolean, flags?: Iterable<string>, labels?: Iterable<string>) {
+  return mail<boolean>("ignored", { mailbox, draftOnly, flags: [...(flags ?? [])], labels: [...(labels ?? [])] });
 }
 
-export function isIgnoredMessage(mailbox: string, flags?: Iterable<string>, labels?: Iterable<string>): boolean {
-  if (isDraftMessage(mailbox, flags, labels)) return true;
-  if (flags) {
-    for (const flag of flags) {
-      if (flag.toLowerCase() === "\\deleted") return true;
-    }
-  }
-  if (labels) {
-    for (const label of labels) {
-      const lower = label.toLowerCase();
-      if (
-        lower === "\\trash" ||
-        lower === "\\junk" ||
-        lower === "\\spam" ||
-        lower === "[gmail]/trash" ||
-        lower === "[gmail]/spam"
-      )
-        return true;
-    }
-  }
-  return false;
+export function isDraftMessage(mailbox: string, flags?: Iterable<string>, labels?: Iterable<string>) {
+  return ignored(mailbox, true, flags, labels);
+}
+
+export function isIgnoredMessage(mailbox: string, flags?: Iterable<string>, labels?: Iterable<string>) {
+  return ignored(mailbox, false, flags, labels);
 }
 
 export function selectSecondaryMailbox(
   account: Account,
   boxes: Pick<ListResponse, "path" | "specialUse" | "flags">[],
-): string | null {
-  const usable = boxes.filter((box) => box.path.toUpperCase() !== "INBOX" && !box.flags?.has("\\Noselect"));
-  if (account.provider === "google") {
-    const allMail =
-      usable.find((box) => box.specialUse === "\\All" || box.flags?.has("\\All")) ??
-      usable.find((box) => box.path === "[Gmail]/All Mail");
-    if (allMail) return allMail.path;
-  }
-  const sent =
-    usable.find((box) => box.specialUse === "\\Sent" || box.flags?.has("\\Sent")) ??
-    usable.find((box) => box.path === "[Gmail]/Sent Mail" || box.path === "Sent Items");
-  return sent?.path ?? null;
+) {
+  return mail<string | null>("secondary", {
+    google: account.provider === "google",
+    boxes: boxes.map(({ path, specialUse, flags }) => ({ path, specialUse, flags: [...(flags ?? [])] })),
+  });
 }
+
+type Sync = { reset: boolean; announce: boolean; range: string | null; cursor: number };
+type Recovery = { state: WatcherState; attempt: number; delay: number; failingSince: number };
 
 type MailboxTarget = { kind: "fixed"; mailbox: string } | { kind: "secondary" };
 
@@ -200,25 +159,22 @@ class SingleMailboxLoop {
           continue;
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const recovery = mail<Recovery>("recover", {
+          auth: this.store.authState(this.account.id).status,
+          attempt: this.attempt,
+          now: Date.now(),
+          connectedAt: this.status.connectedAt,
+          failingSince: this.status.failingSince,
+          jitter: Math.random(),
+        });
         this.status.lastError = "IMAP session ended";
         this.status.errorCount++;
-        const sessionLasted = this.status.connectedAt ? Date.now() - this.status.connectedAt : 0;
-        if (sessionLasted > stableSessionMs) this.status.failingSince = null;
-        this.status.failingSince ??= Date.now();
-        const authState = this.store.authState(this.account.id);
-        if (authState.status === "needs_reauth" || authState.status === "not_connected") {
-          // Retrying cannot fix a revoked or missing grant; wait for a new sign-in (kick) and check again hourly.
-          this.status.state = "auth_blocked";
-          this.onStatusChange();
-          await this.sleep(60 * 60_000);
-          continue;
-        }
-        this.status.state = "backoff";
+        this.status.failingSince = recovery.failingSince;
+        this.status.state = recovery.state;
+        this.attempt = recovery.attempt;
         this.onStatusChange();
-        const delay = backoffFor(this.attempt++);
-        this.log("IMAP session interrupted");
-        await this.sleep(delay);
+        if (recovery.state === "backoff") this.log("IMAP session interrupted");
+        await this.sleep(recovery.delay);
       }
       if (this.running) {
         this.status.reconnects++;
@@ -274,14 +230,15 @@ class SingleMailboxLoop {
         const uidValidity = String(opened.uidValidity);
         this.status.connectedAt = Date.now();
         // Listening before the first catch-up, serialized through one chain, so mail arriving during it is not missed.
-        let draining = Promise.resolve();
+        const initial = this.catchUp(client, mailbox, uidValidity);
+        let draining = initial;
         client.on("exists", () => {
           this.status.lastOkAt = Date.now();
           draining = draining
             .then(() => this.catchUp(client, mailbox, uidValidity))
-            .catch((error) => this.log("IMAP session interrupted"));
+            .catch(() => client.close());
         });
-        await this.catchUp(client, mailbox, uidValidity);
+        await initial;
         this.status.state = "idle";
         this.attempt = 0;
         this.status.lastOkAt = Date.now();
@@ -320,28 +277,21 @@ class SingleMailboxLoop {
   }
 
   private async catchUp(client: ImapFlow, mailbox: string, uidValidity: string) {
-    const saved = this.store.syncState(this.account.id, mailbox);
-    const sameMailbox = saved && saved.uid_validity === uidValidity;
-    const mailboxObj = client.mailbox && typeof client.mailbox === "object" ? client.mailbox : null;
-    const nextUid = mailboxObj ? Number(mailboxObj.uidNext ?? 0) : 0;
-    const exists = mailboxObj ? Number(mailboxObj.exists ?? 0) : 0;
-    // First run or UIDVALIDITY change: start from the newest few without announcing them, so a fresh install does not wake anyone for old mail.
-    if (!sameMailbox) {
-      if (saved) this.store.forgetMailbox(this.account.id, mailbox);
-      if (exists > 0) {
-        const floor = Math.max(1, nextUid - firstSyncLookback);
-        await this.fetchRange(client, mailbox, `${floor}:*`, false);
-      }
-      this.store.saveSyncState(this.account.id, mailbox, uidValidity, Math.max(0, nextUid - 1));
-      return;
-    }
-    if (exists === 0) return;
-    // uidNext comes from SELECT and is not updated by EXISTS, so it cannot tell whether new mail arrived; always ask from the last seen UID.
-    const highest = await this.fetchRange(client, mailbox, `${saved.last_uid + 1}:*`, true);
-    this.store.saveSyncState(this.account.id, mailbox, uidValidity, Math.max(saved.last_uid, highest));
+    const opened = client.mailbox || null;
+    const plan = mail<Sync>("sync", {
+      saved: this.store.syncState(this.account.id, mailbox),
+      validity: uidValidity,
+      next: Number(opened?.uidNext ?? 0),
+      exists: Number(opened?.exists ?? 0),
+    });
+    if (plan.reset) this.store.forgetMailbox(this.account.id, mailbox);
+    if (!plan.range && plan.announce) return;
+    const highest = plan.range ? await this.fetchRange(client, mailbox, plan.range, plan) : 0;
+    this.store.saveSyncState(this.account.id, mailbox, uidValidity, Math.max(plan.cursor, highest));
   }
 
-  private async fetchRange(client: ImapFlow, mailbox: string, range: string, announce: boolean) {
+  private async fetchRange(client: ImapFlow, mailbox: string, range: string, plan: Sync) {
+    const { announce, cursor } = plan;
     let highest = 0;
     const query = {
       uid: true,
@@ -354,8 +304,9 @@ class SingleMailboxLoop {
       uid: true,
     }) as AsyncIterable<FetchMessageObject>) {
       // "n:*" always returns the newest message even when it is below n.
-      const lastSeen = this.store.syncState(this.account.id, mailbox)?.last_uid ?? 0;
-      if (announce && message.uid <= lastSeen) continue;
+      if (announce && message.uid <= cursor) continue;
+      // An arrival during the initial fetch belongs to the queued EXISTS pass.
+      if (!announce && cursor && message.uid > cursor) continue;
       highest = Math.max(highest, message.uid);
       if (isIgnoredMessage(mailbox, message.flags, message.labels)) continue;
       const rawThreadId = (message as { threadId?: string }).threadId ?? null;

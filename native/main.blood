@@ -28,6 +28,11 @@ priv fn dispatch(req: std.json.Value) -> str fails { Invalid } {
         "self" => std.json.encode(self_sent(field(req, "event"))),
         "identity" => std.json.encode(identity(field(req, "event"))),
         "delivery" => std.json.encode(transition(req)),
+        "sync" => std.json.encode(sync_plan(req)),
+        "ignored" => std.json.encode(ignored(req)),
+        "addresses" => std.json.encode(addresses(field(req, "list"))),
+        "secondary" => std.json.encode(secondary(req)),
+        "recover" => std.json.encode(recover(req)),
         _ => fail Invalid {},
     }
 }

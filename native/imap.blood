@@ -1,0 +1,124 @@
+namespace mail
+
+@derive(std.Json)
+priv struct Sync {
+    reset: bool,
+    announce: bool,
+    range: Option<str>,
+    cursor: u64,
+}
+
+// SELECT can report a stale UIDNEXT after EXISTS. Only the saved UID bounds a reconnect.
+priv fn sync_plan(req: std.json.Value) -> Sync {
+    let saved = field(req, "saved")
+    let same = saved.is_object() && string(saved, "uid_validity") == string(req, "validity")
+    let next = num(req, "next")
+    let cursor = if same { num(saved, "last_uid") } else if next > 0 { next - 1 } else { 0 }
+    let floor = if same { cursor + 1 } else if next > 50 { next - 50 } else { 1 }
+    Sync {
+        reset: !same && saved.is_object(),
+        announce: same,
+        range: if num(req, "exists") == 0 { .None } else { .Some("$floor:*") },
+        cursor: cursor,
+    }
+}
+
+priv fn contains_ci(items: std.json.Value, target: str) -> bool {
+    for i in 0..items.len() {
+        let s = (items.at(i) ?? .Null).as_str() ?? ""
+        if std.text.ascii_lower_str(s) == target { return true }
+    }
+    false
+}
+
+priv fn word_byte(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '_'
+}
+
+priv fn draft_box(name: str) -> bool {
+    let s = std.text.ascii_lower_str(name)
+    for i in 0..s.len() {
+        if s.byte(i) != 'd' || (i > 0 && word_byte(s.byte(i-1))) { continue }
+        if s[i..s.len()].starts_with("draft") {
+            let end = i + 5
+            if end < s.len() && s.byte(end) == 's' { end += 1 }
+            if end == s.len() || !word_byte(s.byte(end)) { return true }
+        }
+    }
+    false
+}
+
+priv fn ignored(req: std.json.Value) -> bool {
+    let flags = field(req, "flags")
+    let labels = field(req, "labels")
+    if draft_box(string(req, "mailbox")) || contains_ci(flags, "\\draft") { return true }
+    for label in ["\\draft", "\\drafts", "[gmail]/drafts"] {
+        if contains_ci(labels, label) { return true }
+    }
+    if flag(req, "draftOnly") { return false }
+    if contains_ci(flags, "\\deleted") { return true }
+    for label in ["\\trash", "\\junk", "\\spam", "[gmail]/trash", "[gmail]/spam"] {
+        if contains_ci(labels, label) { return true }
+    }
+    false
+}
+
+priv fn addresses(list: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() {
+        let addr = std.text.lower(string(list.at(i) ?? .Null, "address").trim())
+        if !addr.is_empty() && !out.contains(addr) { out.push(addr.clone()) }
+    }
+    out
+}
+
+priv fn secondary(req: std.json.Value) -> Option<str> {
+    let boxes = field(req, "boxes")
+    let google = flag(req, "google")
+    let best: u64 = 5
+    let chosen: Option<str> = .None
+    for i in 0..boxes.len() {
+        let box = boxes.at(i) ?? .Null
+        let path = string(box, "path")
+        let special = string(box, "specialUse")
+        let flags = field(box, "flags")
+        if std.text.ascii_lower_str(path) == "inbox" || contains_ci(flags, "\\noselect") { continue }
+        let rank: u64 = if google && (special == "\\All" || contains_ci(flags, "\\all")) { 1 }
+            else if google && path == "[Gmail]/All Mail" { 2 }
+            else if special == "\\Sent" || contains_ci(flags, "\\sent") { 3 }
+            else if path == "[Gmail]/Sent Mail" || path == "Sent Items" { 4 }
+            else { 5 }
+        if rank < best {
+            chosen = .Some(path.clone())
+            best = rank
+        }
+    }
+    chosen
+}
+
+@derive(std.Json)
+priv struct Recovery {
+    state: str,
+    attempt: u64,
+    delay: u64,
+    failingSince: u64,
+}
+
+priv fn recover(req: std.json.Value) -> Recovery {
+    let auth = string(req, "auth")
+    let blocked = auth == "needs_reauth" || auth == "not_connected"
+    let attempt = num(req, "attempt")
+    let now = num(req, "now")
+    let connected = num(req, "connectedAt")
+    let since = num(req, "failingSince")
+    let reset = since == 0 || (connected > 0 && now > connected && now - connected > 600000)
+    let delays: [u64; 9] = [2000, 4000, 8000, 16000, 32000, 64000, 128000, 256000, 300000]
+    let delay = delays[std.num.min(attempt, 8)]
+    let jitter = field(req, "jitter").as_f64() ?? 0.5
+    Recovery {
+        state: if blocked { "auth_blocked" } else { "backoff" },
+        attempt: if blocked { attempt } else { attempt + 1 },
+        delay: if blocked { 3600000 } else { (delay.to_f64() * (0.75 + jitter * 0.5)).to_u64() },
+        failingSince: if reset { now } else { since },
+    }
+}
