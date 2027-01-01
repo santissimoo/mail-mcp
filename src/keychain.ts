@@ -3,3 +3,7 @@ export const readSecret = (name: string, account: string) => Bun.secrets.get(key
 export const writeSecret = (name: string, account: string, value: string) =>
   Bun.secrets.set({ ...key(name, account), value });
 export const deleteSecret = (name: string, account: string) => Bun.secrets.delete(key(name, account));
+
+const daemonKey = ["api-token", "executor"] as const;
+export const readDaemonToken = () => readSecret(...daemonKey);
+export const writeDaemonToken = (token: string) => writeSecret(...daemonKey, token);

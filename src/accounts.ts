@@ -6,6 +6,7 @@ export type Account = {
   label?: string;
 };
 export const accounts: Account[] = [];
+export const accountIdPattern = /^[a-z0-9_-]{1,48}$/;
 
 export function configure(entries: Account[]) {
   if (!Array.isArray(entries) || !entries.length) throw Error("No mailboxes configured");
@@ -13,7 +14,7 @@ export function configure(entries: Account[]) {
     if (
       !a ||
       typeof a.id !== "string" ||
-      !/^[a-z0-9_-]{1,48}$/.test(a.id) ||
+      !accountIdPattern.test(a.id) ||
       accounts.some((b) => b.id === a.id) ||
       !["google", "microsoft"].includes(a.provider) ||
       typeof a.address !== "string" ||

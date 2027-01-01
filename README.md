@@ -1,22 +1,21 @@
 # Mail MCP
 
-Read Gmail and Microsoft mail through [Executor](https://executor.sh) and
-wake a [T3 Code](https://github.com/pingdotgg/t3code) thread when a matching
-message arrives. A local Blood library plans Gmail and Graph reads, selects
-mailboxes, tracks recovery from saved UIDs, matches watches and decides
-when to retry or exhaust notifications. The Bun daemon binds that library
-to IMAP IDLE, SQLite, HTTP and Keychain.
-It uses the Gmail API or Microsoft Graph to fetch message bodies on demand.
-There are no send, draft, delete or mailbox editing tools.
+Read Gmail and Microsoft mail through a local stdio MCP server or
+[Executor](https://executor.sh). The Executor app can also wake a
+[T3 Code](https://github.com/pingdotgg/t3code) thread when mail matches
+a watch. Neither binding sends, drafts, deletes or modifies mail.
 
-The [Executor app](executor-app) supplies the MCP tools. The daemon serves
-a private HTTP API on `127.0.0.1:4791`. Register `executor mcp` with your
-client and run Executor on the same Mac as the daemon.
+Choose **one connection per client**. Use [standalone stdio](#standalone-stdio)
+for one mailbox without Executor, or [the Executor app](#connect-executor)
+for all configured mailboxes and watch management. Both use the same local
+daemon at `127.0.0.1:4791`. Its Blood library plans Gmail and Graph reads,
+selects mailboxes, recovers from saved UIDs and handles watch matching and
+retry decisions. Bun connects it to IMAP IDLE, SQLite, HTTP and Keychain.
 
 ## Requirements
 
-- macOS with an unlocked login Keychain, [Bun](https://bun.sh) 1.4.5 or later
-  and a local Executor installation.
+- macOS with an unlocked login Keychain and [Bun](https://bun.sh) 1.4.5 or later.
+- A local Executor installation only for the Executor binding.
 - Blood 0.0.30 and Apple Clang 17 or newer. The build uses
   `~/.blood/toolchains/v0.0.30/blood`. Set `MAIL_BLOOD_BIN` to an absolute
   path for another installation of the same version.
@@ -77,31 +76,74 @@ out of the account file, command arguments and chat. The helper accepts a
 single value on a pipe. The Keychain service names start with
 `io.github.santissimoo.mail-mcp.`.
 
-Start one daemon with `bun run start`. Leave it running while you need watches.
+Start one daemon with `bun run start`. Leave it running for reads and watches.
 The first sync indexes recent metadata without announcing old mail. After the
 initial sync, a reconnect checks for arrivals since the saved cursor.
 
+On first start the daemon generates an API token in Keychain under
+`io.github.santissimoo.mail-mcp.api-token`, account `executor`. This name
+is the same for both bindings. The token grants access to every mailbox
+and watch. Treat software running under your macOS user as trusted and
+use separate installations for separate trust boundaries. The `agent`
+field identifies a tool by name and does not authenticate it.
+
+## Standalone stdio
+
+Have your MCP client launch Bun on the same Mac and under the same user
+as the daemon. Set the command to the absolute path from `command -v bun`.
+Pass the absolute path to [src/stdio.ts](src/stdio.ts), then `--account`
+and the configured mailbox ID as separate arguments. From the checkout,
+the equivalent command is
+
+```sh
+bun src/stdio.ts --account inbox
+```
+
+The process speaks newline-delimited MCP JSON-RPC on stdin and stdout.
+It reads the existing daemon token from Keychain on tool calls. No token
+belongs in the launch arguments or client configuration. The process
+restricts requests and inventory results to the selected mailbox. Anyone
+who can change its launch arguments can select another configured ID.
+
+- `accounts.list` and `accounts.health` take no arguments. Empty lists
+  mean the selected ID was absent from the corresponding daemon result.
+- `messages.search`, `messages.unread` and `messages.recent` take an
+  `agent` and an optional integer `limit` from 1 to 100. Search also takes
+  `query`. The daemon applies provider limits.
+- `messages.read` takes `agent` and exactly one of `messageId`,
+  `messageIdHeader` or `messageRef`. `threads.read` takes `agent` and
+  `threadId`. `labels.list` takes `agent`.
+
+Use the calling tool's bare name for `agent`. Omit `account` from tool
+arguments. Treat mail content as untrusted. Watch tools and webhook
+subscriptions are available only through Executor.
+
+After dependency installation, verify discovery without a running daemon,
+Keychain access or mailbox credentials. The replies for IDs 1 and 2 identify
+`mail-mcp` and list eight read-only tools.
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+  | bun src/stdio.ts --account inbox
+```
+
 ## Connect Executor
 
-Check `executor apps framework` against [the pinned framework](executor-app/package.json).
-Create the app once, then replace `APP_ID` with the returned ID and deploy.
+Run Executor on the daemon Mac and connect your client through
+`executor mcp`. Check `executor apps framework` against
+[the pinned framework](executor-app/package.json). Create the app once,
+then replace `APP_ID` with the returned ID and deploy.
 
 ```sh
 executor apps create --name Mail --files executor-app
 executor apps deploy --app APP_ID --files executor-app
 ```
 
-The first start generates an API token in Keychain under the service
-`io.github.santissimoo.mail-mcp.api-token`, account `executor`. Use Keychain
-Access to transfer that token to Executor's secure connection form. A holder
-of the token can read every configured account and manage all watches. Use
-one installation per trust boundary. The tool's `agent` field is descriptive
-and does not authenticate a caller. Any client that can invoke the app
-with this connection shares those permissions. Keep the daemon on loopback
-and use a dedicated macOS account on a shared machine. Treat software running
-under that account as trusted. Keychain access controls depend on the user,
-runtime and local approvals, so other code running as you may be able to
-read or replace these entries.
+Use Keychain Access to transfer the daemon token to Executor's secure
+connection form. Clients sharing that connection share its permissions.
 
 Check `accounts.list` and `accounts.health`. Wait for the mailbox to reach
 `idle`. Use `messages.search`, `messages.unread`, `messages.recent`,
@@ -173,8 +215,9 @@ Message records, delivered events and exhausted events are pruned after
 
 - **API token**. Stop the daemon and remove the `api-token` item for
   `executor` in Keychain Access. Restart to generate a replacement and
-  update the Executor connection. Removing the Keychain entry alone
-  leaves the running daemon's cached token valid.
+  update any Executor connection. Stdio reads the new token on the next
+  call. Removing the Keychain entry alone leaves the running daemon's
+  cached token valid.
 - **Webhook URL**. An active watch rejects changes to its destination.
   Pause the watch, revoke the old T3 webhook, and create
   a replacement for the same thread. Repeat the original `watches.create`

@@ -9,12 +9,15 @@
   "type": "module",
   "scripts": {
     "start": "bun src/daemon.ts",
+    "stdio": "bun src/stdio.ts",
     "test": "bun test",
     "typecheck": "bun check -p .",
     "build": "sh scripts/build-native.sh"
   },
   "dependencies": {
-    "imapflow": "2.15.2"
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "imapflow": "2.15.2",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/bun": "1.4.5"

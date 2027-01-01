@@ -1,9 +1,9 @@
-// Loopback HTTP API for the Executor app. Bearer token from the keychain; browser-originated requests are refused
+// Loopback HTTP API for the Executor and stdio bindings. Bearer token from the keychain; browser-originated requests are refused
 // (Origin header present, or a Host other than the loopback literal), which blocks web pages and DNS rebinding.
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { accountById } from "./accounts";
-import { readSecret, writeSecret } from "./keychain";
+import { readDaemonToken, writeDaemonToken } from "./keychain";
 import { ProviderHttpError } from "./providers/types";
 import { MailService, PolicyError } from "./service";
 import type { Store } from "./store";
@@ -23,13 +23,11 @@ import {
   type AccountLiveness,
 } from "./watches";
 
-const tokenKey = "api-token";
-
 export async function apiToken() {
-  const existing = await readSecret(tokenKey, "executor");
+  const existing = await readDaemonToken();
   if (existing) return existing;
   const fresh = randomBytes(32).toString("base64url");
-  await writeSecret(tokenKey, "executor", fresh);
+  await writeDaemonToken(fresh);
   return fresh;
 }
 
