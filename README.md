@@ -2,8 +2,10 @@
 
 Read Gmail and Microsoft mail through [Executor](https://executor.sh) and
 wake a [T3 Code](https://github.com/pingdotgg/t3code) thread when a matching
-message arrives. The local Bun daemon listens for IMAP IDLE events, catches
-up from saved UIDs after a reconnect and queues notifications in SQLite.
+message arrives. A local Blood library plans Gmail and Graph reads, selects
+mailboxes, tracks recovery from saved UIDs, matches watches and decides
+when to retry or exhaust notifications. The Bun daemon binds that library
+to IMAP IDLE, SQLite, HTTP and Keychain.
 It uses the Gmail API or Microsoft Graph to fetch message bodies on demand.
 There are no send, draft, delete or mailbox editing tools.
 
@@ -15,6 +17,9 @@ client and run Executor on the same Mac as the daemon.
 
 - macOS with an unlocked login Keychain, [Bun](https://bun.sh) 1.4.5 or later
   and a local Executor installation.
+- Blood 0.0.30 and Apple Clang 17 or newer. The build uses
+  `~/.blood/toolchains/v0.0.30/blood`. Set `MAIL_BLOOD_BIN` to an absolute
+  path for another installation of the same version.
 - An OAuth app you control with offline access to each mailbox. Use its
   provider-approved consent flow to obtain a refresh token first. This project
   handles token renewal and does not include a sign-in wizard.
@@ -33,10 +38,12 @@ mailboxes you intend to monitor.
 
 ## Configure mail
 
-From a checkout, install the dependencies and create a private directory.
+From a checkout, install the dependencies, build the native library and
+create a private directory.
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
+bun run build
 mkdir -p -m 700 "$HOME/.local/share/mail-mcp"
 ```
 
@@ -186,9 +193,18 @@ remove the app's Keychain entries and local state.
 
 ```sh
 bun install --frozen-lockfile --ignore-scripts
+bun run build
 bun run typecheck
 bun test
 ```
+
+Rebuild after changes in [native](native). The daemon loads the library
+from `build/mail.dylib` on macOS or `build/mail.so` on Linux. The synchronous
+[FFI binding](src/native.ts) keeps each new message and its queued wakes in
+one SQLite transaction. It passes JSON in memory and copies the result into
+a caller-owned buffer. The native library has no access to Keychain or the
+network. Token renewal, webhook credentials, watch identity hashes,
+MIME header parsing and HTML conversion stay in the host.
 
 The watcher tests use synthetic messages and mocked Keychain and webhook
 calls. They do not exercise live OAuth, mailboxes or T3.
