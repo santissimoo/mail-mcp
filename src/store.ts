@@ -1,6 +1,6 @@
 // Local state: metadata only. No message bodies, no tokens, no webhook URLs.
 
-import { identify } from "./native";
+import { identify, mail } from "./native";
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -282,13 +282,9 @@ export class Store {
   }
 
   messageByRef(ref: string) {
-    const first = ref.indexOf(":");
-    const last = ref.lastIndexOf(":");
-    if (first <= 0 || last <= first + 1 || last >= ref.length - 1) return null;
-    const account = ref.slice(0, first);
-    const mailbox = ref.slice(first + 1, last);
-    const uid = Number(ref.slice(last + 1));
-    if (!Number.isFinite(uid)) return null;
+    const parts = mail<{ account: string; mailbox: string; uid: number } | null>("ref", { ref });
+    if (!parts) return null;
+    const { account, mailbox, uid } = parts;
     return this.db
       .query<MessageRow, [string, string, number]>(
         "SELECT * FROM messages WHERE account = ? AND mailbox = ? AND uid = ?",
@@ -503,8 +499,8 @@ export class Store {
             `SELECT acked_at FROM deliveries WHERE event_key = ? AND watch_id IN (${placeholders})`,
           )
           .all(key, ...watchIds);
-        if (rows.length === 0) result.unknown.push(key);
-        else if (rows.every((row) => row.acked_at !== null)) result.alreadyAcked.push(key);
+        const state = mail<keyof AckResult>("ackState", { rows });
+        if (state !== "acked") result[state].push(key);
         else {
           this.db
             .query(

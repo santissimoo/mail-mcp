@@ -1,6 +1,5 @@
 namespace mail
 
-
 priv fn field(v: std.json.Value, key: str) -> std.json.Value {
     v.get(key) ?? .Null
 }
@@ -39,6 +38,13 @@ priv fn dispatch(req: std.json.Value) -> str fails { Invalid } {
         "gmailBody" => std.json.encode(gmail_body(field(req, "payload"))),
         "graphSummary" => std.json.encode(graph_summary(field(req, "message"))),
         "recipients" => std.json.encode(recipients(field(req, "people"))),
+        "liveness" => std.json.encode(liveness(field(req, "items"), flag(req, "mailboxes"))),
+        "ref" => std.json.encode(parse_ref(string(req, "ref"))),
+        "labels" => std.json.encode(labels(req)),
+        "ackState" => std.json.encode(ack_disposition(req)),
+        "validate" => std.json.encode(validate_stored(req)?),
+        "account" => account_summary(req).encode(),
+        "wake" => wake(req).encode(),
         _ => fail Invalid {},
     }
 }

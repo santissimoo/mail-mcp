@@ -230,7 +230,7 @@ class SingleMailboxLoop {
         const uidValidity = String(opened.uidValidity);
         this.status.connectedAt = Date.now();
         // Listening before the first catch-up, serialized through one chain, so mail arriving during it is not missed.
-        const initial = this.catchUp(client, mailbox, uidValidity);
+        const initial = Promise.resolve().then(() => this.catchUp(client, mailbox, uidValidity));
         let draining = initial;
         client.on("exists", () => {
           this.status.lastOkAt = Date.now();
@@ -385,16 +385,15 @@ export class MailboxWatcher {
     const p = this.primary.status;
     this.status.state = p.state;
     this.status.connectedAt = p.connectedAt;
-    const events = loops.map((l) => l.status.lastEventAt).filter((v): v is number => v !== null);
-    this.status.lastEventAt = events.length ? Math.max(...events) : null;
+    const mailboxes = loops.map((loop) => ({ ...loop.status }));
+    const health = mail<Pick<WatcherStatus, "lastEventAt" | "lastOkAt" | "errorCount">>("liveness", {
+      items: mailboxes,
+      mailboxes: true,
+    });
+    Object.assign(this.status, health, { mailboxes });
     this.status.lastError = p.lastError;
     this.status.reconnects = p.reconnects;
     this.status.failingSince = p.failingSince;
-    const live = loops.filter((l) => l.status.state !== "stopped");
-    const okTimes = live.map((l) => l.status.lastOkAt);
-    this.status.lastOkAt = live.length && okTimes.every((t) => t !== null) ? Math.min(...(okTimes as number[])) : null;
-    this.status.errorCount = loops.reduce((sum, l) => sum + l.status.errorCount, 0);
-    this.status.mailboxes = loops.map((l) => ({ ...l.status }));
   }
 
   start() {

@@ -194,3 +194,10 @@ priv fn ack_keys(req: std.json.Value) -> Vec<str> fails { Invalid } {
     if keys.is_empty() || keys.len() > 200 { fail Invalid {} }
     keys
 }
+
+priv fn validate_stored(req: std.json.Value) -> bool fails { Invalid } {
+    let filters = unpack(field(req, "watch"))?
+    let _ = check_accounts(filters.accounts, field(req, "providers"))?
+    if filters.matchAll == (filters.hasContentFilters || !filters.threadIds.is_empty()) { fail Invalid {} }
+    true
+}

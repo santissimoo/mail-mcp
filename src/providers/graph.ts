@@ -120,7 +120,7 @@ export class GraphOps implements MailOps {
 
   async listLabels() {
     const listed = await this.request<{ value: { id: string; displayName: string }[] }>(pathFor("labels"));
-    return listed.value.map((category) => ({ id: category.displayName, name: category.displayName }));
+    return mail<{ id: string; name: string }[]>("labels", { google: false, items: listed.value });
   }
 
   async resolve(hint: { messageIdHeader?: string | null }) {

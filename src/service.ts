@@ -1,3 +1,4 @@
+import { mail } from "./native";
 import { accountById, accounts, type Account } from "./accounts";
 import { GmailOps } from "./providers/gmail";
 import { GraphOps } from "./providers/graph";
@@ -38,13 +39,13 @@ export class MailService {
   connectedAccounts() {
     return accounts.map((account) => {
       const state = this.store.authState(account.id);
-      return {
+      return mail<Pick<Account, "id" | "address" | "label" | "provider"> & { status: typeof state.status }>("account", {
         id: account.id,
         address: account.address,
         label: account.label,
         provider: account.provider,
         status: state.status,
-      };
+      });
     });
   }
 

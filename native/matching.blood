@@ -119,3 +119,26 @@ priv fn identity(event: std.json.Value) -> Identity {
         value: if has_provider { provider } else { string(event, "message_id") },
     }
 }
+
+priv fn wake(req: std.json.Value) -> std.json.Value {
+    let event = field(req, "event")
+    let watch = field(req, "watch")
+    let o = std.json.object()
+    let key = identity(event).ref
+    o.push("source", .Str("mail-mcp"))
+    o.push("key", .Str(key.clone()))
+    o.push("messageRef", .Str(key))
+    o.push("account", field(event, "account"))
+    o.push("mailbox", field(event, "mailbox"))
+    let thread = string(event, "thread_id").trim()
+    if thread.is_empty() { o.push("threadId", .Null) }
+    else if flag(req, "google") { o.push("threadId", .Str(google_id(thread, false))) }
+    else { o.push("threadId", .Str(thread)) }
+    o.push("isFromSelf", .Bool(self_sent(event)))
+    if watch.is_object() {
+        o.push("watchId", field(watch, "id"))
+        if !string(watch, "label").is_empty() { o.push("label", field(watch, "label")) }
+    }
+    o.push("receivedAt", field(req, "receivedAt"))
+    o.finish()
+}

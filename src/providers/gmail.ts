@@ -133,7 +133,7 @@ export class GmailOps implements MailOps {
   async listLabels() {
     if (!this.labelCache) {
       const listed = await this.request<{ labels?: { id: string; name: string }[] }>(pathFor("labels"));
-      this.labelCache = (listed.labels ?? []).map(({ id, name }) => ({ id, name }));
+      this.labelCache = mail<{ id: string; name: string }[]>("labels", { google: true, items: listed.labels });
     }
     return this.labelCache;
   }

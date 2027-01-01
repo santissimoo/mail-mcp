@@ -200,7 +200,7 @@ export const summarizeWatch = (
   const listening = filters.accounts
     .filter((account) => liveness.has(account))
     .map((account) => ({ account, ...liveness.get(account)! }));
-  const okTimes = listening.map((entry) => entry.lastOkAt);
+  const health = mail<Pick<AccountLiveness, "lastOkAt" | "errorCount">>("liveness", { items: listening });
   return {
     id: watch.id,
     label: watch.label ?? null,
@@ -220,11 +220,8 @@ export const summarizeWatch = (
     enabled: watch.enabled === 1,
     requireAck: watch.require_ack === 1,
     idempotencyKey: watch.idempotency_key,
-    lastOkAt:
-      listening.length && okTimes.every((t) => t !== null)
-        ? new Date(Math.min(...(okTimes as number[]))).toISOString()
-        : null,
-    errorCount: listening.reduce((sum, entry) => sum + entry.errorCount, 0),
+    lastOkAt: health.lastOkAt === null ? null : new Date(health.lastOkAt).toISOString(),
+    errorCount: health.errorCount,
     listening: listening.map((entry) => ({
       account: entry.account,
       state: entry.state,
@@ -307,7 +304,7 @@ function fingerprintOfStored(watch: Watch) {
 export function validateStoredWatches(store: Store) {
   for (const watch of store.watches()) {
     try {
-      mail("update", { input: {}, watch, providers: providers() });
+      mail("validate", { watch, providers: providers() });
     } catch {
       store.markWatch(watch.id, { enabled: 0, last_error: "Invalid or missing scope. Delete and recreate the watch." });
     }
@@ -484,19 +481,11 @@ export function matches(watch: WatchLike, event: NewMailEvent) {
 }
 
 export function wakePayload(event: NewMailEvent, watch?: Pick<Watch, "id" | "label">) {
-  const threadId = normalizeEventThreadId(event.account, event.thread_id);
-  const isFromSelf = isEventFromSelf(event);
-  return {
-    source: "mail-mcp",
-    key: messageRef(event),
-    messageRef: messageRef(event),
-    account: event.account,
-    mailbox: event.mailbox,
-    threadId,
-    isFromSelf,
-    ...(watch ? { watchId: watch.id, ...(watch.label ? { label: watch.label } : {}) } : {}),
-    receivedAt: new Date(event.received_at).toISOString(),
-  };
+  const google = accounts.some((account) => account.id === event.account && account.provider === "google");
+  return mail<{
+    source: string; key: string; messageRef: string; account: string; mailbox: string;
+    threadId: string | null; isFromSelf: boolean; watchId?: string; label?: string; receivedAt: string;
+  }>("wake", { event, watch, google, receivedAt: new Date(event.received_at).toISOString() });
 }
 
 export function enqueueWakes(store: Store, event: NewMailEvent, threadLimit = maxThreadIdsPerWatch) {
